@@ -69,6 +69,12 @@ pub(all) struct ClusterSimConfig {
   s3_bw_mbps : Double // 单流带宽（bytes/mbps = 微秒）
   rates : @simstore.BillRates
   vcpu_price_per_hour : Double
+  // 可选 S3 尾延迟 / 429-503 限流 / 重试退避建模（默认 0，不消耗 rng）
+  s3_tail_spike_prob : Double
+  s3_tail_spike_p50_us : Double
+  s3_throttle_prob : Double
+  s3_retry_backoff_us : Double
+  s3_max_retries : Int
 }
 
 ///|
@@ -88,6 +94,25 @@ pub fn ClusterSimConfig::modern(rates : @simstore.BillRates) -> ClusterSimConfig
     s3_bw_mbps: 100.0,
     rates,
     vcpu_price_per_hour: 0.0416,
+    s3_tail_spike_prob: 0.0,
+    s3_tail_spike_p50_us: 0.0,
+    s3_throttle_prob: 0.0,
+    s3_retry_backoff_us: 0.0,
+    s3_max_retries: 0,
+  }
+}
+
+///|
+/// 恶劣 S3 环境预设：注入 2% 长尾毛刺（500ms）+ 3% 429/503 限流与指数退避重试。
+pub fn ClusterSimConfig::noisy_s3(rates : @simstore.BillRates) -> ClusterSimConfig {
+  let base = ClusterSimConfig::modern(rates)
+  {
+    ..base,
+    s3_tail_spike_prob: 0.02,
+    s3_tail_spike_p50_us: 500000.0,
+    s3_throttle_prob: 0.03,
+    s3_retry_backoff_us: 50000.0,
+    s3_max_retries: 3,
   }
 }
 

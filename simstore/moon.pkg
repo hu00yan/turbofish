@@ -2,6 +2,7 @@ import {
   "turbofish/core",
   "turbofish/store",
   "moonbitlang/core/math",
+  "moonbitlang/core/encoding/utf8",
 }
 
 #cfg(any(target="native", target="llvm"))

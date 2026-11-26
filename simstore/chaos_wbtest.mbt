@@ -461,3 +461,34 @@ async test "DST Chaos: dual-layer simulation with SimStore as underlying store" 
   let cost = sim.cost()
   assert_eq(cost.puts, 1)
 }
+
+///|
+async test "DST Chaos: 429 Retry-After backoff, CasRace, and PaginationFault" {
+  let sim = SimStore::new(SimConfig::aws_default(2027U))
+  let chaos = ChaosStore::new(sim, 2028UL)
+  chaos.set_base_latency(100.0)
+  chaos.put("ns/head", b"v0")
+
+  // 1. 429 TooManyRequests with Retry-After=250ms
+  chaos.inject_429(key_prefix="ns/head", retry_after_ms=250, latency_us=1000.0, max_triggers=1)
+  let t0 = chaos.virtual_time_us()
+  let got = chaos.retry_get("ns/head", 3)
+  assert_eq(got, Some(b"v0"))
+  // 1000us (fault) + 250000us (Retry-After) + 100us (retry success) = 251100us
+  assert_eq(chaos.virtual_time_us() - t0, 251100.0)
+  assert_eq(chaos.last_http_status(), 200)
+
+  // 2. CasRace: advances version and causes retry_cas to re-read & succeed
+  let ver0 = chaos.head_version("ns/head")
+  chaos.inject_cas_race(max_triggers=1, msg="racer")
+  assert_eq(chaos.put_if_match("ns/head", ver0, b"v1"), false)
+  assert_eq(chaos.last_http_status(), 412)
+  assert_eq(chaos.head_version("ns/head") != ver0, true)
+  assert_eq(chaos.retry_cas("ns/head", 3, fn(_) { b"v2" }), true)
+  assert_eq(chaos.get("ns/head"), Some(b"v2"))
+
+  // 3. PaginationFault + retry_list
+  chaos.inject_pagination_fault(max_triggers=1)
+  assert_eq(chaos.list("ns/"), [])
+  assert_eq(chaos.retry_list("ns/", 3), ["ns/head"])
+}

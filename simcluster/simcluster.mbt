@@ -186,6 +186,8 @@ priv struct SimState {
   // 统计
   mut gets : Int
   mut puts : Int
+  mut s3_retries : Int
+  mut s3_throttles : Int
   query_lat_ms : Array[Double]
   write_lat_ms : Array[Double]
   mut dropped_queries : Int
@@ -225,6 +227,8 @@ fn SimState::new(
     flush_seq: 0,
     gets: 0,
     puts: 0,
+    s3_retries: 0,
+    s3_throttles: 0,
     query_lat_ms: Array(),
     write_lat_ms: Array(),
     dropped_queries: 0,
@@ -264,6 +268,47 @@ fn SimState::sample_ttfb(self : SimState, p50 : Double) -> Double {
   }
   let z = (-2.0 * @math.ln(u1c)).sqrt() * @math.cos(pi2 * u2)
   p50 * @math.exp(self.cfg.s3_ttfb_sigma * z)
+}
+
+///|
+/// 采样一次 S3 IO 延迟（含可选尾延迟毛刺与 429/503 限流退避重试）。
+/// 当 s3_tail_spike_prob 与 s3_throttle_prob 均为 0 时不消耗额外 rng。
+fn SimState::sample_s3_io(
+  self : SimState,
+  base_p50 : Double,
+  transfer_us : Double,
+  is_get : Bool,
+) -> Double {
+  let mut io = self.sample_ttfb(base_p50) + transfer_us
+  if self.cfg.s3_tail_spike_prob > 0.0 &&
+    self.rng.next_f64() < self.cfg.s3_tail_spike_prob {
+    io += self.sample_ttfb(self.cfg.s3_tail_spike_p50_us)
+  }
+  if self.cfg.s3_throttle_prob > 0.0 {
+    let max_r = if self.cfg.s3_max_retries > 0 {
+      self.cfg.s3_max_retries
+    } else {
+      1
+    }
+    let mut attempt = 0
+    while attempt < max_r {
+      if self.rng.next_f64() < self.cfg.s3_throttle_prob {
+        self.s3_throttles += 1
+        self.s3_retries += 1
+        if is_get {
+          self.gets += 1
+        } else {
+          self.puts += 1
+        }
+        let mult = (1 << attempt).to_double()
+        io += self.cfg.s3_retry_backoff_us * mult + self.sample_ttfb(base_p50)
+        attempt += 1
+      } else {
+        break
+      }
+    }
+  }
+  io
 }
 
 ///|
@@ -491,8 +536,11 @@ fn SimState::handle_query(self : SimState, idx : Int, arrival : Double) -> Unit 
       puts: 0,
     })
   } else {
-    let io = self.sample_ttfb(self.cfg.s3_get_ttfb_p50_us) +
-      QUERY_DECODE_KB / self.cfg.s3_bw_mbps
+    let io = self.sample_s3_io(
+      self.cfg.s3_get_ttfb_p50_us,
+      QUERY_DECODE_KB / self.cfg.s3_bw_mbps,
+      true,
+    )
     self.gets += 1
     if self.cfg.async_io {
       // 只占一条 slot：IO 立刻起飞，CPU 任务等 IO 回来才 ready（期间热查询可插空）
@@ -536,8 +584,11 @@ fn SimState::handle_direct_write(
 ) -> Unit {
   let p = idx % self.cfg.serve_processes
   let rows = self.wl.rows_per_write
-  let io = self.sample_ttfb(self.cfg.s3_put_ttfb_p50_us) +
-    self.rows_transfer_us(rows)
+  let io = self.sample_s3_io(
+    self.cfg.s3_put_ttfb_p50_us,
+    self.rows_transfer_us(rows),
+    false,
+  )
   self.push_job({
     kind: JOB_WRITE,
     proc: p,
@@ -568,7 +619,10 @@ fn SimState::flush_window(self : SimState, at : Double) -> Unit {
   // 三个对象并发上传：最慢那次决定提交时间
   let mut ttfb = 0.0
   for _ in 0..<3 {
-    ttfb = dmax(ttfb, self.sample_ttfb(self.cfg.s3_put_ttfb_p50_us))
+    ttfb = dmax(
+      ttfb,
+      self.sample_s3_io(self.cfg.s3_put_ttfb_p50_us, 0.0, false),
+    )
   }
   let start_at = dmax(at, first + self.cfg.group_commit_window_us)
   self.push_job({

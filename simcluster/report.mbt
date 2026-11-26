@@ -27,6 +27,8 @@ pub(all) struct ClusterSimReport {
   avg_s3_slot_util : Double
   total_s3_gets : Int
   total_s3_puts : Int
+  s3_retries : Int
+  s3_throttles : Int
   compaction_events : Int
   monthly_s3_get_usd : Double
   monthly_s3_put_usd : Double
@@ -106,6 +108,8 @@ fn SimState::report(self : SimState) -> ClusterSimReport {
     avg_s3_slot_util: slot_util,
     total_s3_gets: self.gets,
     total_s3_puts: self.puts,
+    s3_retries: self.s3_retries,
+    s3_throttles: self.s3_throttles,
     compaction_events: self.compaction_events,
     monthly_s3_get_usd: get_usd,
     monthly_s3_put_usd: put_usd,
@@ -179,6 +183,8 @@ pub fn ClusterSimReport::to_json_string(self : ClusterSimReport) -> String {
   )
   b.write_string("  \"total_s3_gets\": " + self.total_s3_gets.to_string() + ",\n")
   b.write_string("  \"total_s3_puts\": " + self.total_s3_puts.to_string() + ",\n")
+  b.write_string("  \"s3_retries\": " + self.s3_retries.to_string() + ",\n")
+  b.write_string("  \"s3_throttles\": " + self.s3_throttles.to_string() + ",\n")
   b.write_string("  \"compaction_events\": " + self.compaction_events.to_string() + ",\n")
   b.write_string(
     "  \"monthly_s3_get_usd\": " + fmt_fixed(self.monthly_s3_get_usd, 4) + ",\n",

@@ -128,6 +128,11 @@ pub(all) struct SimConfig {
   delete_error_probability : Double
   // 缓存远端延迟注入因子（默认 0.0）：当 > 0 时，NVMe/内存缓存命中也会注入按比例模拟的 S3 延迟
   cache_remote_delay_factor : Double
+  // HTTP 429 / 503 限流与 Retry-After 退避建模（默认 0.0，不消耗 rng）
+  throttle_429_probability : Double
+  throttle_503_probability : Double
+  retry_after_base_us : Double
+  max_retries : Int
 }
 
 ///|
@@ -158,6 +163,10 @@ pub fn SimConfig::aws_default(seed : UInt) -> SimConfig {
     list_error_probability: 0.0,
     delete_error_probability: 0.0,
     cache_remote_delay_factor: 0.0,
+    throttle_429_probability: 0.0,
+    throttle_503_probability: 0.0,
+    retry_after_base_us: 100000.0,
+    max_retries: 3,
   }
 }
 
@@ -266,6 +275,9 @@ pub struct SimStore {
   mut bill_delete : Double
   mut bill_egress : Double
   mut max_latency_us : Double
+  mut throttled_429 : Int
+  mut throttled_503 : Int
+  mut last_http_status : Int
 }
 
 ///|
@@ -305,6 +317,9 @@ pub fn SimStore::new(cfg : SimConfig) -> SimStore {
     bill_delete: 0.0,
     bill_egress: 0.0,
     max_latency_us: 0.0,
+    throttled_429: 0,
+    throttled_503: 0,
+    last_http_status: 200,
   }
 }
 
@@ -463,7 +478,9 @@ pub impl @store.ObjectStore for SimStore with fn put(
   self.puts += 1
   let fail = self.should_fail(self.cfg.put_error_probability)
   self.record_latency(
-    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) + self.extra_s3_latency(),
+    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) +
+    bandwidth_us(value.length(), self.cfg.s3_bandwidth_mbps) +
+    self.extra_s3_latency(),
   )
   self.charge_put()
   if fail {
@@ -471,6 +488,65 @@ pub impl @store.ObjectStore for SimStore with fn put(
     return
   }
   self.put_raw(key, value)
+}
+
+///|
+/// S3 Multipart Upload 模拟：CreateMultipartUpload + N × UploadPart + CompleteMultipartUpload。
+/// 每段按 part_size（默认 8MB）切分，逐段计入传输延迟与 Class A PUT 费用，最后 Complete 再计 1 次 Class A 请求。
+pub fn SimStore::put_multipart(
+  self : SimStore,
+  key : String,
+  value : Bytes,
+  part_size~ : Int = 8388608,
+) -> Bool {
+  self.op_count += 1
+  let ps = if part_size > 0 { part_size } else { 8388608 }
+  let total = value.length()
+  let n_parts = if total == 0 { 1 } else { (total + ps - 1) / ps }
+  // 1. CreateMultipartUpload (Class A)
+  self.puts += 1
+  self.charge_put()
+  let create_fail = self.should_fail(self.cfg.put_error_probability)
+  self.record_latency(
+    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) +
+    self.extra_s3_latency(),
+  )
+  if create_fail {
+    self.errors += 1
+    return false
+  }
+  // 2. UploadPart × n_parts (Class A + part-level payload transfer latency)
+  for i in 0..<n_parts {
+    let start = i * ps
+    let rem = total - start
+    let pbytes = if rem > ps { ps } else if rem < 0 { 0 } else { rem }
+    self.puts += 1
+    self.charge_put()
+    let part_fail = self.should_fail(self.cfg.put_error_probability)
+    self.record_latency(
+      self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) +
+      bandwidth_us(pbytes, self.cfg.s3_bandwidth_mbps) +
+      self.extra_s3_latency(),
+    )
+    if part_fail {
+      self.errors += 1
+      return false
+    }
+  }
+  // 3. CompleteMultipartUpload (Class A)
+  self.puts += 1
+  self.charge_put()
+  let complete_fail = self.should_fail(self.cfg.put_error_probability)
+  self.record_latency(
+    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) +
+    self.extra_s3_latency(),
+  )
+  if complete_fail {
+    self.errors += 1
+    return false
+  }
+  self.put_raw(key, value)
+  true
 }
 
 ///|
@@ -482,10 +558,12 @@ pub impl @store.ObjectStore for SimStore with fn put_if_match(
 ) -> Bool {
   self.op_count += 1
   self.puts += 1
-  // 真 S3 条件写：无论 CAS 成败都是一次 PUT 请求（延迟 + 费用）。
+  // 真 S3 条件写：无论 CAS 成败都是一次 PUT 请求（TTFB + 传输延迟 + 费用）。
   let fail = self.should_fail(self.cfg.put_error_probability)
   self.record_latency(
-    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) + self.extra_s3_latency(),
+    self.sample_lognormal(self.cfg.s3_put_ttfb_p50_us) +
+    bandwidth_us(value.length(), self.cfg.s3_bandwidth_mbps) +
+    self.extra_s3_latency(),
   )
   self.charge_put()
   if fail {
@@ -529,20 +607,35 @@ pub impl @store.ObjectStore for SimStore with fn get_range(
     self.record_latency(self.cfg.mem_us + extra)
     match self.data.get(key) {
       Some(value) => {
+        if len <= 0 {
+          return Some(Bytes::make(0, b'\x00'))
+        }
         let lo = if offset < 0 { 0 } else { offset }
         let hi = if offset + len > value.length() {
           value.length()
         } else {
           offset + len
         }
-        self.bytes_logical_read += (if hi > lo { hi - lo } else { 0 }).to_int64()
+        if hi <= lo {
+          // 416 Range Not Satisfiable（越界区间，与 S3Client::get_range 一致返回 None）
+          self.last_http_status = 416
+          return None
+        }
+        self.bytes_logical_read += (hi - lo).to_int64()
         return Some(slice_bytes(value, offset, len))
       }
-      None => return None
+      None => {
+        self.last_http_status = 404
+        return None
+      }
     }
   }
   match self.data.get(key) {
     Some(value) => {
+      if len <= 0 {
+        // 退化空区间（len <= 0，与 S3Client::get_range 一致）：不产生请求。
+        return Some(Bytes::make(0, b'\x00'))
+      }
       let lo = if offset < 0 { 0 } else { offset }
       let hi = if offset + len > value.length() {
         value.length()
@@ -550,8 +643,21 @@ pub impl @store.ObjectStore for SimStore with fn get_range(
         offset + len
       }
       if hi <= lo {
-        // 退化空区间：不产生请求。
-        return Some(Bytes::make(0, b'\x00'))
+        // 416 Range Not Satisfiable（越界区间，与 S3Client::get_range 一致返回 None）。
+        if !self.nvme.contains(key) {
+          self.s3_gets += 1
+          self.charge_get(0)
+          let fail = self.should_fail(self.cfg.get_error_probability)
+          self.record_latency(
+            self.sample_lognormal(self.cfg.s3_get_ttfb_p50_us) +
+            self.extra_s3_latency(),
+          )
+          if fail {
+            self.errors += 1
+          }
+        }
+        self.last_http_status = 416
+        return None
       }
       let ranged_hit = match self.ranges.get(key) {
         Some(rs) => rs.iter().any(r => r.0 <= lo && r.1 >= hi)
@@ -621,36 +727,68 @@ pub impl @store.ObjectStore for SimStore with fn get_range(
 }
 
 ///|
+///|
+/// ListObjectsV2 单页查询（continuation-token 为上一页最后一个 key）。
+/// 返回 `(本页 keys, next_continuation_token)`；若触发 list_error_probability 返回 `([], None)`。
+pub fn SimStore::list_paginated(
+  self : SimStore,
+  prefix : String,
+  continuation_token~ : String? = None,
+  max_keys~ : Int = 1000,
+) -> (Array[String], String?) {
+  let limit = if max_keys > 0 { max_keys } else { 1000 }
+  let fail = self.should_fail(self.cfg.list_error_probability)
+  self.lists += 1
+  self.record_latency(
+    self.sample_lognormal(self.cfg.s3_list_p50_us) + self.extra_s3_latency(),
+  )
+  self.charge_list()
+  if fail {
+    self.errors += 1
+    return ([], None)
+  }
+  let all : Array[String] = Array()
+  for kv in self.data.iter() {
+    if kv.0.has_prefix(prefix) {
+      match continuation_token {
+        Some(tok) => if kv.0 > tok { all.push(kv.0) }
+        None => all.push(kv.0)
+      }
+    }
+  }
+  all.sort()
+  if all.length() <= limit {
+    return (all, None)
+  }
+  let page : Array[String] = Array()
+  for i in 0..<limit {
+    page.push(all[i])
+  }
+  let next_tok = page[limit - 1]
+  (page, Some(next_tok))
+}
+
+///|
 pub impl @store.ObjectStore for SimStore with fn list(
   self : SimStore,
   prefix : String,
 ) -> Array[String] {
   self.op_count += 1
-  let fail = self.should_fail(self.cfg.list_error_probability)
   let out : Array[String] = Array()
-  for kv in self.data.iter() {
-    if kv.0.has_prefix(prefix) {
-      out.push(kv.0)
+  let mut token : String? = None
+  while true {
+    let (page, next_token) = self.list_paginated(
+      prefix,
+      continuation_token=token,
+      max_keys=1000,
+    )
+    for k in page {
+      out.push(k)
     }
-  }
-  out.sort()
-  if fail {
-    self.lists += 1
-    self.record_latency(
-      self.sample_lognormal(self.cfg.s3_list_p50_us) + self.extra_s3_latency(),
-    )
-    self.charge_list()
-    self.errors += 1
-    return []
-  }
-  // ListObjectsV2 每页最多 1000 key；LIST 请求数 = 页数。
-  let pages = if out.length() == 0 { 1 } else { (out.length() + 999) / 1000 }
-  self.lists += pages
-  for _ in 0..<pages {
-    self.record_latency(
-      self.sample_lognormal(self.cfg.s3_list_p50_us) + self.extra_s3_latency(),
-    )
-    self.charge_list()
+    match next_token {
+      Some(t) => token = Some(t)
+      None => break
+    }
   }
   out
 }
@@ -854,6 +992,24 @@ pub fn SimStore::reset_cost(self : SimStore) -> Unit {
   self.bill_list = 0.0
   self.bill_delete = 0.0
   self.bill_egress = 0.0
+  self.throttled_429 = 0
+  self.throttled_503 = 0
+  self.last_http_status = 200
+}
+
+///|
+pub fn SimStore::throttled_429(self : SimStore) -> Int {
+  self.throttled_429
+}
+
+///|
+pub fn SimStore::throttled_503(self : SimStore) -> Int {
+  self.throttled_503
+}
+
+///|
+pub fn SimStore::last_http_status(self : SimStore) -> Int {
+  self.last_http_status
 }
 
 ///|

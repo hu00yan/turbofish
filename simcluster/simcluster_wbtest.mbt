@@ -169,3 +169,18 @@ test "report renders summary table and json fields" {
   assert_true(sum > 0.0)
   assert_true((sum - r.monthly_total_usd) < 1.0e-6)
 }
+
+///|
+test "noisy_s3 models tail spikes, throttling retries, and stays deterministic" {
+  let wl = WorkloadSpec::kv_mixed()
+  let clean = run_cluster_sim(ClusterSimConfig::modern(test_rates()), wl, seed=99U)
+  let noisy_cfg = ClusterSimConfig::noisy_s3(test_rates())
+  let noisy1 = run_cluster_sim(noisy_cfg, wl, seed=99U)
+  let noisy2 = run_cluster_sim(noisy_cfg, wl, seed=99U)
+  assert_eq(noisy1.to_json_string(), noisy2.to_json_string())
+  assert_eq(clean.s3_retries, 0)
+  assert_eq(clean.s3_throttles, 0)
+  assert_true(noisy1.s3_retries > 0)
+  assert_true(noisy1.s3_throttles > 0)
+  assert_true(noisy1.query_p99_ms > clean.query_p99_ms)
+}

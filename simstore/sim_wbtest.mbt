@@ -696,3 +696,74 @@ async test "extreme tail latency injection: 1s long tail spikes properly simulat
   // 在 5% 的 1 秒长尾注入下，max_latency_us 必然突破 500ms（> 500,000 µs）
   assert_eq(c.max_latency_us > 500000.0, true)
 }
+
+///|
+async test "get_range 416 OOB returns None; len <= 0 returns empty" {
+  let s = SimStore::new(SimConfig::aws_default(701U))
+  s.put("ns/_segments/seg0/rows/id.bin", b"0123456789")
+  s.put("ns/_meta/namespace.json", b"abc")
+  assert_eq(s.get_range("ns/_segments/seg0/rows/id.bin", 10, 5), None)
+  assert_eq(s.get_range("ns/_segments/seg0/rows/id.bin", 50, 5), None)
+  assert_eq(s.last_http_status(), 416)
+  assert_eq(s.get_range("ns/_segments/seg0/rows/id.bin", 2, 0), Some(Bytes::make(0, b'\x00')))
+  // Resident key OOB also returns None
+  assert_eq(s.get_range("ns/_meta/namespace.json", 3, 2), None)
+  // Cold S3 416 also returns None and bills 1 S3 GET
+  s.cold()
+  s.reset_cost()
+  assert_eq(s.get_range("ns/_segments/seg0/rows/id.bin", 10, 5), None)
+  assert_eq(s.cost().s3_gets, 1)
+}
+
+///|
+async test "put payload bandwidth latency and put_multipart Class A billing" {
+  let s1 = SimStore::new(SimConfig::aws_default(702U))
+  let s2 = SimStore::new(SimConfig::aws_default(702U))
+  s1.put("k", Bytes::make(100, b'\x01'))
+  s2.put("k", Bytes::make(10000000, b'\x01')) // 10MB => +100ms at 100 MB/s
+  assert_eq(s2.cost().total_latency_us > s1.cost().total_latency_us + 90000.0, true)
+
+  // Multipart: 20MB with 8MB parts => 3 parts + Create + Complete = 5 Class A PUTs
+  let sm = SimStore::new(SimConfig::aws_default(703U))
+  let big = Bytes::make(20 * 1024 * 1024, b'\x07')
+  assert_eq(sm.put_multipart("ns/_segments/seg0/vec/v.bin", big), true)
+  let c = sm.cost()
+  assert_eq(c.puts, 5)
+  assert_eq(c.class_a_ops, 5)
+  assert_eq(abs_f64(c.bill_class_a - 5.0 * 0.005 / 1000.0) < 1.0e-12, true)
+  assert_eq(sm.get("ns/_segments/seg0/vec/v.bin") is Some(_), true)
+}
+
+///|
+async test "SimStore list continuation-token pagination and 429/503 Retry-After" {
+  let s = SimStore::new(SimConfig::aws_default(704U))
+  for i in 0..<5 {
+    s.put("p/k\{i}", b"v")
+  }
+  let (p1, tok1) = s.list_paginated("p/", max_keys=2)
+  assert_eq(p1, ["p/k0", "p/k1"])
+  assert_eq(tok1, Some("p/k1"))
+  let (p2, tok2) = s.list_paginated("p/", continuation_token=tok1, max_keys=2)
+  assert_eq(p2, ["p/k2", "p/k3"])
+  assert_eq(tok2, Some("p/k3"))
+  let (p3, tok3) = s.list_paginated("p/", continuation_token=tok2, max_keys=2)
+  assert_eq(p3, ["p/k4"])
+  assert_eq(tok3, None)
+
+  // 429/503 Retry-After backoff
+  let base = SimConfig::aws_default(705U)
+  let cfg : SimConfig = {
+    ..base,
+    throttle_429_probability: 0.3,
+    throttle_503_probability: 0.2,
+    retry_after_base_us: 50000.0,
+    max_retries: 3,
+  }
+  let st = SimStore::new(cfg)
+  for i in 0..<50 {
+    st.put("t/k\{i}", b"x")
+  }
+  assert_eq(st.throttled_429() > 0, true)
+  assert_eq(st.throttled_503() > 0, true)
+  assert_eq(st.cost().retries > 0, true)
+}

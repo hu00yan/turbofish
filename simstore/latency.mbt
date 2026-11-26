@@ -88,6 +88,38 @@ fn SimStore::extra_s3_latency(self : SimStore) -> Double {
     self.retries += 1
     d += self.sample_lognormal_sigma(self.cfg.retry_p50_us, 0.47)
   }
+  if self.cfg.throttle_429_probability > 0.0 ||
+    self.cfg.throttle_503_probability > 0.0 {
+    let max_r = if self.cfg.max_retries > 0 { self.cfg.max_retries } else { 1 }
+    let base = if self.cfg.retry_after_base_us > 0.0 {
+      self.cfg.retry_after_base_us
+    } else {
+      100000.0
+    }
+    let mut attempt = 0
+    while attempt < max_r {
+      let r = self.rng.next_f64()
+      if r < self.cfg.throttle_429_probability {
+        self.throttled_429 += 1
+        self.retries += 1
+        self.last_http_status = 429
+        let mult = (1 << attempt).to_double()
+        d += base * mult
+        attempt += 1
+      } else if r < self.cfg.throttle_429_probability +
+        self.cfg.throttle_503_probability {
+        self.throttled_503 += 1
+        self.retries += 1
+        self.last_http_status = 503
+        let mult = (1 << attempt).to_double()
+        d += base * mult
+        attempt += 1
+      } else {
+        self.last_http_status = 200
+        break
+      }
+    }
+  }
   d
 }
 

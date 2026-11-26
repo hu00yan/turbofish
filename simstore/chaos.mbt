@@ -18,10 +18,13 @@
 #derive(Eq, Debug)
 pub(all) enum InjectedFault {
   RateLimit503(String)
+  TooManyRequests429(String, Int) // (message, retry_after_ms)
   PreconditionFailed412(String)
+  CasRace(String) // interleaved concurrent writer won before put_if_match
   NotFound404(String)
   ConnectionReset(String)
   TruncatedRangeGet(Int)
+  PaginationFault(String)
   LatencySpike(Double)
 }
 
@@ -29,10 +32,14 @@ pub(all) enum InjectedFault {
 pub fn InjectedFault::to_string(self : InjectedFault) -> String {
   match self {
     RateLimit503(msg) => "503 RateLimit/SlowDown: \{msg}"
+    TooManyRequests429(msg, retry_after_ms) =>
+      "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}"
     PreconditionFailed412(msg) => "412 PreconditionFailed: \{msg}"
+    CasRace(msg) => "412 CasRace: \{msg}"
     NotFound404(msg) => "404 NotFound: \{msg}"
     ConnectionReset(msg) => "ConnectionReset/Timeout: \{msg}"
     TruncatedRangeGet(n) => "TruncatedRangeGet(-\{n}B)"
+    PaginationFault(msg) => "PaginationFault: \{msg}"
     LatencySpike(us) => "LatencySpike(+\{us}us)"
   }
 }
@@ -254,6 +261,70 @@ pub fn FaultRule::latency_spike(
 }
 
 ///|
+pub fn FaultRule::rate_limit_429(
+  name~ : String = "429-throttled",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 5000.0,
+  retry_after_ms~ : Int = 100,
+  max_triggers~ : Int = -1,
+  msg~ : String = "TooManyRequests",
+) -> FaultRule {
+  {
+    name,
+    op_pattern: "*",
+    key_prefix,
+    probability,
+    fault: TooManyRequests429(msg, retry_after_ms),
+    latency_us,
+    max_triggers,
+    triggered_count: 0,
+  }
+}
+
+///|
+pub fn FaultRule::cas_race(
+  name~ : String = "cas-race",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 1000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "concurrent-writer",
+) -> FaultRule {
+  {
+    name,
+    op_pattern: "PUT_IF_MATCH",
+    key_prefix,
+    probability,
+    fault: CasRace(msg),
+    latency_us,
+    max_triggers,
+    triggered_count: 0,
+  }
+}
+
+///|
+pub fn FaultRule::pagination_fault(
+  name~ : String = "pagination-fault",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 2000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "InvalidContinuationToken",
+) -> FaultRule {
+  {
+    name,
+    op_pattern: "LIST",
+    key_prefix,
+    probability,
+    fault: PaginationFault(msg),
+    latency_us,
+    max_triggers,
+    triggered_count: 0,
+  }
+}
+
+///|
 pub struct ChaosStore[S] {
   inner : S
   seed : UInt64
@@ -266,6 +337,8 @@ pub struct ChaosStore[S] {
   mut faults_injected : Int
   mut total_calls : Int
   mut last_injected_fault : InjectedFault?
+  mut last_http_status : Int
+  mut last_retry_after_us : Double
   mut enabled : Bool
 }
 
@@ -283,6 +356,8 @@ pub fn[S] ChaosStore::new(inner : S, seed : UInt64) -> ChaosStore[S] {
     faults_injected: 0,
     total_calls: 0,
     last_injected_fault: None,
+    last_http_status: 200,
+    last_retry_after_us: 0.0,
     enabled: true,
   }
 }
@@ -346,6 +421,16 @@ pub fn[S] ChaosStore::last_fault(self : ChaosStore[S]) -> InjectedFault? {
 }
 
 ///|
+pub fn[S] ChaosStore::last_http_status(self : ChaosStore[S]) -> Int {
+  self.last_http_status
+}
+
+///|
+pub fn[S] ChaosStore::last_retry_after_us(self : ChaosStore[S]) -> Double {
+  self.last_retry_after_us
+}
+
+///|
 pub fn[S] ChaosStore::get_trace(
   self : ChaosStore[S],
 ) -> Array[ChaosTraceEvent] {
@@ -380,6 +465,8 @@ pub fn[S] ChaosStore::replay_reset(self : ChaosStore[S]) -> Unit {
   self.faults_injected = 0
   self.total_calls = 0
   self.last_injected_fault = None
+  self.last_http_status = 200
+  self.last_retry_after_us = 0.0
   for r in self.rules {
     r.triggered_count = 0
   }
@@ -504,6 +591,68 @@ pub fn[S] ChaosStore::inject_latency_spike(
 }
 
 ///|
+pub fn[S] ChaosStore::inject_429(
+  self : ChaosStore[S],
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 5000.0,
+  retry_after_ms~ : Int = 100,
+  max_triggers~ : Int = -1,
+  msg~ : String = "TooManyRequests",
+) -> Unit {
+  self.add_rule(
+    FaultRule::rate_limit_429(
+      key_prefix~,
+      probability~,
+      latency_us~,
+      retry_after_ms~,
+      max_triggers~,
+      msg~,
+    ),
+  )
+}
+
+///|
+pub fn[S] ChaosStore::inject_cas_race(
+  self : ChaosStore[S],
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 1000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "concurrent-writer",
+) -> Unit {
+  self.add_rule(
+    FaultRule::cas_race(
+      key_prefix~,
+      probability~,
+      latency_us~,
+      max_triggers~,
+      msg~,
+    ),
+  )
+}
+
+///|
+pub fn[S] ChaosStore::inject_pagination_fault(
+  self : ChaosStore[S],
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 2000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "InvalidContinuationToken",
+) -> Unit {
+  self.add_rule(
+    FaultRule::pagination_fault(
+      key_prefix~,
+      probability~,
+      latency_us~,
+      max_triggers~,
+      msg~,
+    ),
+  )
+}
+
+///|
 fn[S] ChaosStore::record_trace(
   self : ChaosStore[S],
   op : ChaosOp,
@@ -531,6 +680,8 @@ fn[S] ChaosStore::evaluate_fault(
 ) -> InjectedFault? {
   self.total_calls += 1
   self.last_injected_fault = None
+  self.last_http_status = 200
+  self.last_retry_after_us = 0.0
   if !self.enabled {
     return None
   }
@@ -556,10 +707,29 @@ fn[S] ChaosStore::evaluate_fault(
       self.faults_injected += 1
       self.last_injected_fault = Some(r.fault)
       self.virtual_time_us += r.latency_us
+      match r.fault {
+        RateLimit503(_) => self.last_http_status = 503
+        TooManyRequests429(_, retry_after_ms) => {
+          self.last_http_status = 429
+          self.last_retry_after_us = retry_after_ms.to_double() * 1000.0
+        }
+        PreconditionFailed412(_) | CasRace(_) => self.last_http_status = 412
+        NotFound404(_) => self.last_http_status = 404
+        ConnectionReset(_) | PaginationFault(_) => self.last_http_status = 500
+        TruncatedRangeGet(_) => self.last_http_status = 206
+        LatencySpike(_) => ()
+      }
       return Some(r.fault)
     }
   }
   None
+}
+
+///|
+fn[S] ChaosStore::apply_retry_backoff(self : ChaosStore[S]) -> Unit {
+  if self.last_retry_after_us > 0.0 {
+    self.virtual_time_us += self.last_retry_after_us
+  }
 }
 
 ///|
@@ -574,6 +744,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
       None
     }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
+      None
+    }
     Some(PreconditionFailed412(msg)) => {
       self.record_trace(op, fault, false, "412 PreconditionFailed: \{msg}")
       None
@@ -586,12 +765,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, false, "ConnectionReset/Timeout: \{msg}")
       None
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.get(key)
       let (succ, desc) = match res {
         Some(bs) => (true, "Some(\{bs.length()}B)")
-        None => (false, "None")
+        None => {
+          self.last_http_status = 404
+          (false, "None")
+        }
       }
       self.record_trace(op, None, succ, desc)
       res
@@ -632,6 +814,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
       ()
     }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
+      ()
+    }
     Some(PreconditionFailed412(msg)) => {
       self.record_trace(op, fault, false, "412 Conflict: \{msg}")
       ()
@@ -654,7 +845,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
         "OK (\{value.length()}B) [spike +\{us}us]",
       )
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
       self.virtual_time_us += self.base_latency_us
       self.inner.put(key, value)
       self.record_trace(op, None, true, "OK (\{value.length()}B)")
@@ -686,8 +877,31 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
       )
       false
     }
+    Some(CasRace(msg)) => {
+      // 模拟并发写者抢先提交，推进底层版本号后再执行 CAS（必然失败）
+      self.virtual_time_us += self.base_latency_us
+      let raced_bytes = @utf8.encode(msg.exact_view())
+      self.inner.put(key, raced_bytes)
+      let ok = self.inner.put_if_match(key, expected, value)
+      self.record_trace(
+        op,
+        fault,
+        ok,
+        "412 CasRace (concurrent writer won: \{msg}, CAS=\{ok})",
+      )
+      ok
+    }
     Some(RateLimit503(msg)) => {
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
+      false
+    }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
       false
     }
     Some(ConnectionReset(msg)) => {
@@ -704,7 +918,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
       self.record_trace(op, fault, ok, "CAS=\{ok} [spike +\{us}us]")
       ok
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(PaginationFault(_)) => {
       self.virtual_time_us += self.base_latency_us
       let ok = self.inner.put_if_match(key, expected, value)
       self.record_trace(op, None, ok, "CAS=\{ok}")
@@ -731,6 +945,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
   match fault {
     Some(RateLimit503(msg)) => {
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
+      None
+    }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
       None
     }
     Some(PreconditionFailed412(msg)) => {
@@ -785,6 +1008,16 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, succ, "\{desc} [spike +\{us}us]")
       res
     }
+    Some(CasRace(_)) | Some(PaginationFault(_)) => {
+      self.virtual_time_us += self.base_latency_us
+      let res = self.inner.get_range(key, offset, len)
+      let (succ, desc) = match res {
+        Some(bs) => (true, "Some(\{bs.length()}B)")
+        None => (false, "None")
+      }
+      self.record_trace(op, None, succ, desc)
+      res
+    }
     None => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.get_range(key, offset, len)
@@ -810,6 +1043,19 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn li
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
       []
     }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
+      []
+    }
+    Some(PaginationFault(msg)) => {
+      self.record_trace(op, fault, false, "PaginationFault: \{msg}")
+      []
+    }
     Some(PreconditionFailed412(msg)) => {
       self.record_trace(op, fault, false, "412 Conflict: \{msg}")
       []
@@ -833,7 +1079,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn li
       )
       res
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.list(prefix)
       self.record_trace(op, None, true, "count=\{res.length()}")
@@ -860,6 +1106,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn de
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
       ()
     }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
+      ()
+    }
     Some(PreconditionFailed412(msg)) => {
       self.record_trace(op, fault, false, "412 Conflict: \{msg}")
       ()
@@ -877,7 +1132,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn de
       self.inner.delete(key)
       self.record_trace(op, fault, true, "OK [spike +\{us}us]")
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
       self.virtual_time_us += self.base_latency_us
       self.inner.delete(key)
       self.record_trace(op, None, true, "OK")
@@ -902,6 +1157,15 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn he
       self.record_trace(op, fault, false, "503 SlowDown: \{msg}")
       None
     }
+    Some(TooManyRequests429(msg, retry_after_ms)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "429 TooManyRequests (Retry-After=\{retry_after_ms}ms): \{msg}",
+      )
+      None
+    }
     Some(PreconditionFailed412(msg)) => {
       self.record_trace(op, fault, false, "412 Conflict: \{msg}")
       None
@@ -924,7 +1188,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn he
       self.record_trace(op, fault, succ, "\{desc} [spike +\{us}us]")
       res
     }
-    Some(TruncatedRangeGet(_)) => {
+    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.head_version(key)
       let (succ, desc) = match res {
@@ -1004,7 +1268,7 @@ pub async fn[S : @store.ObjectStore] ChaosStore::retry_get(
       None =>
         match self.last_injected_fault {
           None => return None
-          Some(_) => ()
+          Some(_) => self.apply_retry_backoff()
         }
     }
   }
@@ -1021,11 +1285,16 @@ pub async fn[S : @store.ObjectStore] ChaosStore::retry_get_range(
 ) -> Bytes? {
   for _ in 0..<max_attempts {
     match self.get_range(key, offset, len) {
-      Some(v) => if v.length() >= len { return Some(v) }
+      Some(v) =>
+        if v.length() >= len {
+          return Some(v)
+        } else {
+          self.apply_retry_backoff()
+        }
       None =>
         match self.last_injected_fault {
           None => return None
-          Some(_) => ()
+          Some(_) => self.apply_retry_backoff()
         }
     }
   }
@@ -1044,7 +1313,7 @@ pub async fn[S : @store.ObjectStore] ChaosStore::retry_put(
     match self.last_injected_fault {
       None => return true
       Some(LatencySpike(_)) => return true
-      Some(_) => ()
+      Some(_) => self.apply_retry_backoff()
     }
   }
   false
@@ -1064,8 +1333,26 @@ pub async fn[S : @store.ObjectStore] ChaosStore::retry_cas(
     if self.put_if_match(key, cur_ver, next_val) {
       return true
     }
+    self.apply_retry_backoff()
   }
   false
+}
+
+///|
+pub async fn[S : @store.ObjectStore] ChaosStore::retry_list(
+  self : ChaosStore[S],
+  prefix : String,
+  max_attempts : Int,
+) -> Array[String] {
+  for _ in 0..<max_attempts {
+    let res = self.list(prefix)
+    match self.last_injected_fault {
+      None => return res
+      Some(LatencySpike(_)) => return res
+      Some(_) => self.apply_retry_backoff()
+    }
+  }
+  []
 }
 
 pub extend InjectedFault with Eq::{not_equal, equal}

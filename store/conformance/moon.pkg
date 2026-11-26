@@ -1,0 +1,14 @@
+#cfg(target="native")
+import {
+  "turbofish/core",
+  "turbofish/store",
+  "turbofish/simstore",
+  "turbofish/fsstore",
+  "moonbitlang/async",
+} for "test"
+
+options(
+  targets: {
+    "conformance_test.mbt": [ "native" ],
+  },
+)

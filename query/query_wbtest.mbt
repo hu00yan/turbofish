@@ -1417,3 +1417,156 @@ async test "warm_namespace preloads metadata, global parts load lazily" {
   assert_eq(s.cost().gets, 0)
   assert_eq(s.cost().ranged_gets, 0)
 }
+
+///|
+async test "coalesce_ranges and get_range_many_coalesced reduce ranged_gets" {
+  let merged = @store.coalesce_ranges(
+    [(100, 20), (0, 10), (15, 10), (200000, 50)],
+    max_gap=100,
+    max_span=1000,
+  )
+  // (0,10) + (15,10) -> (0,25); (100,20) gap=75 <= 100 -> (0,120); (200000,50) separate
+  assert_eq(merged, [(0, 120), (200000, 50)])
+  let s = @store.MemStore::new()
+  let blob = Bytes::makei(500, fn(i) { (i % 251).to_byte() })
+  s.put("slab.bin", blob)
+  s.cold()
+  s.reset_cost()
+  let reqs = [
+    ("slab.bin", 200, 30),
+    ("missing.bin", 0, 10),
+    ("slab.bin", 10, 20),
+    ("slab.bin", 40, 25),
+    ("slab.bin", 400, 50),
+  ]
+  let res = @store.get_range_many_coalesced(s, reqs, max_gap=32, max_span=300)
+  assert_eq(res.length(), 5)
+  assert_eq(res[0], Some(blob[200:230].to_owned()))
+  assert_eq(res[1], None)
+  assert_eq(res[2], Some(blob[10:30].to_owned()))
+  assert_eq(res[3], Some(blob[40:65].to_owned()))
+  assert_eq(res[4], Some(blob[400:450].to_owned()))
+  // (10,30) 与 (40,65) 合并为 1 次，(200,230) 1 次，(400,450) 1 次，missing 1 次 = 4 次（原 5 次）
+  assert_eq(s.cost().ranged_gets, 4)
+}
+
+///|
+async test "coarse segment pruning skips irrelevant segments in multi-segment vec_search" {
+  let s = @store.MemStore::new()
+  let cent = @format.Centroids::{
+    dim: 2,
+    data: [1.0, 0.0, 0.0, 1.0],
+  }
+  tput(s, "prune/_centroids/v1.bin", @format.encode_centroids(cent))
+  let ns_meta : @format.NamespaceMeta = {
+    format: "seekpond/v1",
+    ns_name: "prune",
+    head_manifest: "m1",
+    vec_global_version: None,
+    distance_metric: "cosine",
+    vector_dim: 2,
+    vector_dtype: "f32",
+    k1: 1.2,
+    b: 0.75,
+    fts_tokenizer: None,
+  }
+  tput(
+    s,
+    "prune/_meta/namespace.json",
+    @utf8.encode(ns_meta.to_json().stringify()),
+  )
+  let man : @format.ManifestData = {
+    id: "m1",
+    parent: None,
+    segments: [
+      {
+        id: "seg-a",
+        row_count: 1,
+        min_id: 1UL,
+        max_id: 1UL,
+        doc_len_sum: 0,
+        size_bytes: 0,
+      },
+      {
+        id: "seg-b",
+        row_count: 1,
+        min_id: 2UL,
+        max_id: 2UL,
+        doc_len_sum: 0,
+        size_bytes: 0,
+      },
+    ],
+    deleted: [],
+    deleted_roar: None,
+    centroid_version: "v1",
+    vec_global_version: None,
+    global_gen: None,
+    num_docs: 2,
+    avg_doc_len: 1.0,
+  }
+  tput(
+    s,
+    "prune/_manifest/m1.json",
+    @utf8.encode(man.to_json().stringify()),
+  )
+  // seg-a: partition 0; seg-b: partition 1
+  let p0 = @format.VecPart::{ cid: 0, dim: 2, rows: [0], data: [1.0, 0.0] }
+  let p1 = @format.VecPart::{ cid: 1, dim: 2, rows: [0], data: [0.0, 1.0] }
+  let meta_a = seg_meta_json_bytes("seg-a", 1, 1UL, 1UL, [0])
+  let meta_b = seg_meta_json_bytes("seg-b", 1, 2UL, 2UL, [1])
+  tput(s, "prune/_segments/seg-a/meta.json", meta_a)
+  tput(s, "prune/_segments/seg-b/meta.json", meta_b)
+  tput(
+    s,
+    "prune/_segments/seg-a/rows/id.bin",
+    @format.encode_col(@format.ColU64([1UL])),
+  )
+  tput(
+    s,
+    "prune/_segments/seg-b/rows/id.bin",
+    @format.encode_col(@format.ColU64([2UL])),
+  )
+  tput(
+    s,
+    "prune/_segments/seg-a/vec/part-0.bin",
+    @format.encode_part(p0, false),
+  )
+  tput(
+    s,
+    "prune/_segments/seg-b/vec/part-1.bin",
+    @format.encode_part(p1, false),
+  )
+  let n = open(s, "prune")
+  s.cold()
+  s.reset_cost()
+  // nprobe=1, query=[1,0] -> probes=[0]; seg-b 只含 partition 1，被剪枝且不读 vec/part-1.bin
+  let res = vec_search(n, [1.0, 0.0], 5, 1, None)
+  assert_eq(ids_of(res), [1UL])
+  assert_eq(seg_centroid_cache.get("prune/v1/seg-a") is Some(_), true)
+  assert_eq(seg_centroid_cache.get("prune/v1/seg-b") is Some(_), true)
+  // seg-b 的 vec_parts 应该为空（未被读取）
+  assert_eq(n.cache.get("seg-b").unwrap().vec_parts.is_empty(), true)
+}
+
+///|
+test "simd score_f32_batch matches scalar vec_score_of across metrics" {
+  let qv : Array[Float] = [0.6, 0.8, -0.5, 0.25]
+  let qvn = normalize_query(qv)
+  let vecs : Array[Float] = [
+    1.0, 0.0, 0.0, 0.0,
+    0.3, 0.4, -0.2, 0.1,
+    -0.5, 0.5, 0.5, -0.5,
+  ]
+  let q_b = floats_to_le_bytes(qv)
+  let qn_b = floats_to_le_bytes(qvn)
+  let v_b = floats_to_le_bytes(vecs)
+  for euclidean in [false, true] {
+    for norm in [false, true] {
+      let batch = score_f32_batch(euclidean, norm, q_b, qn_b, v_b, 0, 4, 3)
+      for i in 0..<3 {
+        let scalar = vec_score_of(euclidean, norm, qv, qvn, vecs, i * 4, 4)
+        assert_eq(approx(batch[i], scalar, 1.0e-5), true)
+      }
+    }
+  }
+}

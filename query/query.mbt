@@ -828,7 +828,7 @@ pub async fn[S : @store.ObjectStore] seg_read_components_many(
     }
   }
   if !slab_ranges.is_empty() {
-    let rs = @store.ObjectStore::get_range_many(n.store, slab_ranges)
+    let rs = @store.get_range_many_coalesced(n.store, slab_ranges)
     for j in 0..<slab_pos.length() {
       out[slab_pos[j]] = rs[j]
     }

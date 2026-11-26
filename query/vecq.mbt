@@ -13,6 +13,51 @@
 // rank 从 1 计，两个列表各取 top-k。
 
 ///|
+/// 将 `Array[Float]` 打包为小端 f32 字节序列，供 SIMD 批打分内核消费。
+fn floats_to_le_bytes(arr : Array[Float]) -> Bytes {
+  let b = Buffer()
+  for v in arr {
+    b.write_float_le(v)
+  }
+  b.to_bytes()
+}
+
+///|
+/// 批量对连续 `n` 个 `dim` 维小端 f32 向量打分（SIMD 批内核）：
+/// - euclidean：score = -l2sq(qv, row)
+/// - cosine 且已归一化：score = dot(qv_norm, row)
+/// - cosine 未归一化：score = 1 - cosine_dist(qv, row)
+fn score_f32_batch(
+  metric_euclidean : Bool,
+  vec_normalized : Bool,
+  qv_bytes : Bytes,
+  qv_norm_bytes : Bytes,
+  vecs_bytes : Bytes,
+  vecs_off : Int,
+  dim : Int,
+  n : Int,
+) -> FixedArray[Double] {
+  let out : FixedArray[Double] = FixedArray::make(n, 0.0)
+  if n <= 0 || dim <= 0 {
+    return out
+  }
+  if metric_euclidean {
+    @core.l2sq_f32_batch(qv_bytes, 0, vecs_bytes, vecs_off, dim, n, out)
+    for i in 0..<n {
+      out[i] = -out[i]
+    }
+  } else if vec_normalized {
+    @core.dot_f32_batch(qv_norm_bytes, 0, vecs_bytes, vecs_off, dim, n, out)
+  } else {
+    @core.cosine_dist_f32_batch(qv_bytes, 0, vecs_bytes, vecs_off, dim, n, out)
+    for i in 0..<n {
+      out[i] = 1.0 - out[i]
+    }
+  }
+  out
+}
+
+///|
 /// 选出距查询向量最近的 nprobe 个中心（按距离升序返回 cid）。
 /// euclidean=true 时按 l2sq 选择（中心未归一化）；否则 cosine。
 fn select_probes(
@@ -27,15 +72,24 @@ fn select_probes(
   }
   let np = if nprobe < kk { nprobe } else { kk }
   let dists : Array[(Int, Double)] = Array(capacity=kk)
-  for cid in 0..<kk {
-    // euclidean namespace：l2sq 最小 = 欧氏最近；
-    // cosine：手工构造的旧 namespace 中心未必归一化，保持通用 cosine
-    let d = if euclidean {
-      @core.l2sq_f32(qv, 0, cent.data, cid * cent.dim, cent.dim)
+  if cent.dim > 0 {
+    let q_bytes = floats_to_le_bytes(qv)
+    let c_bytes = floats_to_le_bytes(cent.data)
+    let batch_dists : FixedArray[Double] = FixedArray::make(kk, 0.0)
+    if euclidean {
+      @core.l2sq_f32_batch(q_bytes, 0, c_bytes, 0, cent.dim, kk, batch_dists)
     } else {
-      @core.cosine_dist_f32(qv, 0, cent.data, cid * cent.dim, cent.dim)
+      @core.cosine_dist_f32_batch(
+        q_bytes, 0, c_bytes, 0, cent.dim, kk, batch_dists,
+      )
     }
-    dists.push((cid, d))
+    for cid in 0..<kk {
+      dists.push((cid, batch_dists[cid]))
+    }
+  } else {
+    for cid in 0..<kk {
+      dists.push((cid, 0.0))
+    }
   }
   dists.sort_by(fn(a, b) { a.1.compare(b.1) })
   let out : Array[Int] = Array(capacity=np)
@@ -143,6 +197,62 @@ fn adc_score(dist : Double, euclidean : Bool) -> Double {
 }
 
 ///|
+/// per-segment 质心摘要缓存（key: `"{ns}/{centroid_version}/{seg_id}"`）。
+let seg_centroid_cache : Map[String, Array[Float]] = Map([])
+
+///|
+/// 计算并缓存 per-segment 质心摘要（优先使用段内本地质心均值，其次使用全局 centroids
+/// 中该段持有的 partitions 均值）。结果常驻 `seg_centroid_cache`。
+fn[S] ensure_seg_centroid_summary(
+  n : Namespace[S],
+  seg_id : String,
+  cs : CachedSeg,
+  cent : @format.Centroids,
+) -> Array[Float]? {
+  let cache_key = "\{n.ns}/\{n.manifest.centroid_version}/\{seg_id}"
+  match seg_centroid_cache.get(cache_key) {
+    Some(c) => return Some(c)
+    None => ()
+  }
+  let (src, cids) : (@format.Centroids, Array[Int]) = match cs.local_cent {
+    Some(lc) if lc.k() > 0 && lc.dim > 0 => {
+      let all : Array[Int] = Array(capacity=lc.k())
+      for i in 0..<lc.k() {
+        all.push(i)
+      }
+      (lc, all)
+    }
+    _ => (cent, cs.partitions)
+  }
+  let dim = src.dim
+  let kk = src.k()
+  if dim <= 0 || kk <= 0 || cids.is_empty() {
+    return None
+  }
+  let acc : Array[Double] = Array::make(dim, 0.0)
+  let mut cnt = 0
+  for cid in cids {
+    if cid >= 0 && cid < kk {
+      let base = cid * dim
+      for d in 0..<dim {
+        acc[d] += src.data[base + d].to_double()
+      }
+      cnt += 1
+    }
+  }
+  if cnt == 0 {
+    return None
+  }
+  let inv = 1.0 / cnt.to_double()
+  let mean : Array[Float] = Array(capacity=dim)
+  for d in 0..<dim {
+    mean.push(Float::from_double(acc[d] * inv))
+  }
+  seg_centroid_cache.set(cache_key, mean)
+  Some(mean)
+}
+
+///|
 /// 读取段内本地自适应 IVF 质心（`vec/centroids` 组件，常驻 CachedSeg）。
 async fn[S : @store.ObjectStore] seg_local_centroids(
   n : Namespace[S],
@@ -197,16 +307,49 @@ async fn[S : @store.ObjectStore] vec_segment(
     return []
   }
   let euclidean = n.meta.distance_metric == "euclidean"
-  let seg_probes = match seg_local_centroids(n, cs, seg.id) {
-    Some(lc) => select_probes(lc, qv, nprobe.max(1), euclidean)
-    None => probes
-  }
-  let qadc = if euclidean { qv } else { qv_norm }
-  let base = "\{n.ns}/_segments/\{seg.id}"
   let part_set : Set[Int] = Set([])
   for cid in cs.partitions {
     part_set.add(cid)
   }
+  // 若已确定该段无本地质心，且全局 probes 与段分区无交集，则直接剪枝（跳过 load_matcher 与 vec/part-* I/O）。
+  let no_local_cent = (cs.local_cent_tried && cs.local_cent is None) ||
+    (
+      cs.slab_tried &&
+      (
+        match cs.slab_index {
+          Some(idx) => slab_entry_of(idx, "vec/centroids") is None
+          None => false
+        }
+      )
+    )
+  if no_local_cent {
+    let mut any_probe = false
+    for cid in probes {
+      if part_set.contains(cid) {
+        any_probe = true
+        break
+      }
+    }
+    if !any_probe {
+      return []
+    }
+  }
+  let seg_probes = match seg_local_centroids(n, cs, seg.id) {
+    Some(lc) => select_probes(lc, qv, nprobe.max(1), euclidean)
+    None => probes
+  }
+  let mut has_any_part = false
+  for cid in seg_probes {
+    if part_set.contains(cid) {
+      has_any_part = true
+      break
+    }
+  }
+  if !has_any_part {
+    return []
+  }
+  let qadc = if euclidean { qv } else { qv_norm }
+  let base = "\{n.ns}/_segments/\{seg.id}"
   let matcher : RowMatcher? = if seg_bs is Some(_) {
     None
   } else {
@@ -239,6 +382,8 @@ async fn[S : @store.ObjectStore] vec_segment(
       cs.vec_parts.set(missing_cids[i], bs)
     }
   }
+  let qv_bytes = floats_to_le_bytes(qv)
+  let qv_norm_bytes = floats_to_le_bytes(qv_norm)
   let cands : Array[(Int, Double)] = Array()
   let pq_cands : Array[(Int, Double)] = Array()
   let mut has_pq = false
@@ -311,24 +456,45 @@ async fn[S : @store.ObjectStore] vec_segment(
           "part dim mismatch: \{part.dim} vs qv \{qv.length()}",
         )
       }
-      for i in 0..<part.rows.length() {
-        let row = part.rows[i]
-        let ok = match seg_bs {
-          Some(b) => b.get(row)
-          None =>
-            match matcher {
-              Some(m) => matcher_at(m, row)
-              None => true
-            }
+      let nrows = part.rows.length()
+      if nrows > 0 {
+        let dtype8 = match bs.get(18) {
+          Some(x) => x.to_int()
+          None => 0
         }
-        if !ok {
-          continue
+        let vec_base = 20 + nrows * 4
+        let raw_f32 = dtype8 == @format.DT_F32 &&
+          vec_base + nrows * part.dim * 4 <= bs.length()
+        let vecs_bytes = if raw_f32 {
+          bs
+        } else {
+          floats_to_le_bytes(part.data)
         }
-        let score = vec_score_of(
-          euclidean, cs.vec_normalized, qv, qv_norm, part.data,
-          i * part.dim, part.dim,
+        let vecs_off = if raw_f32 { vec_base } else { 0 }
+        let scores = score_f32_batch(
+          euclidean,
+          cs.vec_normalized,
+          qv_bytes,
+          qv_norm_bytes,
+          vecs_bytes,
+          vecs_off,
+          part.dim,
+          nrows,
         )
-        cands.push((row, score))
+        for i in 0..<nrows {
+          let row = part.rows[i]
+          let ok = match seg_bs {
+            Some(b) => b.get(row)
+            None =>
+              match matcher {
+                Some(m) => matcher_at(m, row)
+                None => true
+              }
+          }
+          if ok {
+            cands.push((row, scores[i]))
+          }
+        }
       }
     }
   }
@@ -671,6 +837,30 @@ fn[S] score_global_part(
   let gp_rows = gp.rows
   let num_rows = gp_rows.length()
   let has_tomb = !(tomb.is_empty())
+  let mut all_norm = true
+  let mut any_norm = false
+  for s in seg_norm {
+    if s {
+      any_norm = true
+    } else {
+      all_norm = false
+    }
+  }
+  let uniform_scoring = euclidean || all_norm || !any_norm
+  let batch_scores : FixedArray[Double]? = if uniform_scoring &&
+    num_rows > 0 &&
+    dim > 0 {
+    let qv_b = floats_to_le_bytes(qv)
+    let qvn_b = floats_to_le_bytes(qv_norm)
+    let gp_b = floats_to_le_bytes(gp_data)
+    Some(
+      score_f32_batch(
+        euclidean, all_norm, qv_b, qvn_b, gp_b, 0, dim, num_rows,
+      ),
+    )
+  } else {
+    None
+  }
 
   for i in 0..<num_rows {
     let (si, row) = gp_rows[i]
@@ -711,13 +901,18 @@ fn[S] score_global_part(
       continue
     }
 
-    let off = i * dim
-    let score = if euclidean {
-      -@core.l2sq_f32(qv, 0, gp_data, off, dim)
-    } else if seg_norm[si] {
-      @core.dot_f32(qv_norm, 0, gp_data, off, dim)
-    } else {
-      1.0 - @core.cosine_dist_f32(qv, 0, gp_data, off, dim)
+    let score = match batch_scores {
+      Some(bs) => bs[i]
+      None => {
+        let off = i * dim
+        if euclidean {
+          -@core.l2sq_f32(qv, 0, gp_data, off, dim)
+        } else if seg_norm[si] {
+          @core.dot_f32(qv_norm, 0, gp_data, off, dim)
+        } else {
+          1.0 - @core.cosine_dist_f32(qv, 0, gp_data, off, dim)
+        }
+      }
     }
     heap.push(id, score)
   }
@@ -813,6 +1008,22 @@ async fn[S : @store.ObjectStore] vec_slab_delta_candidates(
       continue
     }
     let rows = data.length() / vdim
+    if rows <= 0 {
+      continue
+    }
+    let qv_b = floats_to_le_bytes(qv)
+    let qvn_b = floats_to_le_bytes(qv_norm)
+    let data_b = floats_to_le_bytes(data)
+    let scores = score_f32_batch(
+      euclidean,
+      cs.vec_normalized,
+      qv_b,
+      qvn_b,
+      data_b,
+      0,
+      vdim,
+      rows,
+    )
     for row in 0..<rows {
       let ok = match seg_bs {
         Some(bs) => bs.get(row)
@@ -833,10 +1044,7 @@ async fn[S : @store.ObjectStore] vec_slab_delta_candidates(
         Some(aids) => if !aids.contains(id) { continue }
         None => ()
       }
-      let score = vec_score_of(
-        euclidean, cs.vec_normalized, qv, qv_norm, data, row * vdim, vdim,
-      )
-      out.set(id, score)
+      out.set(id, scores[row])
     }
   }
   out
@@ -1063,8 +1271,60 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
     return merge_slab_delta_results(base, delta, k)
   }
   let tomb = tombstones_of(n)
+  let nseg = n.manifest.segments.length()
+  if nseg > 1 {
+    prewarm_seg_metas(n)
+  }
+  let probe_set : Set[Int] = Set([])
+  for cid in probes {
+    probe_set.add(cid)
+  }
+  let candidate_segs : Array[Int] = Array(capacity=nseg)
+  for si in 0..<nseg {
+    let seg = n.manifest.segments[si]
+    let cs = ensure_seg(n, si)
+    let skip_filter = match pushdown {
+      Some(p) =>
+        match p.seg_bitsets.get(seg.id) {
+          Some(bs) => bs.is_empty()
+          None => true
+        }
+      None => !seg_may_match(cs, filter)
+    }
+    if skip_filter {
+      continue
+    }
+    // 粗粒度段剪枝：多段且 nprobe < cent.k() 时，若已知段不含本地质心且 partitions 与 probes 无交集，
+    // 直接剪枝；同时缓存段质心摘要供后续查询复用。
+    let _ = ensure_seg_centroid_summary(n, seg.id, cs, cent)
+    if nseg > 1 && nprobe < cent.k() && !cs.partitions.is_empty() {
+      let no_local = (cs.local_cent_tried && cs.local_cent is None) ||
+        (
+          cs.slab_tried &&
+          (
+            match cs.slab_index {
+              Some(idx) => slab_entry_of(idx, "vec/centroids") is None
+              None => false
+            }
+          )
+        )
+      if no_local {
+        let mut overlap = false
+        for cid in cs.partitions {
+          if probe_set.contains(cid) {
+            overlap = true
+            break
+          }
+        }
+        if !overlap {
+          continue
+        }
+      }
+    }
+    candidate_segs.push(si)
+  }
   let cands : Array[(Int, Int, Double)] = Array()
-  for si in 0..<n.manifest.segments.length() {
+  for si in candidate_segs {
     for
       c in vec_segment(
         n, si, qv, qv_norm, probes, nprobe, k, filter, pushdown, false,

@@ -712,6 +712,9 @@ pub async fn[S : @store.ObjectStore] eval_pushdown_filter(
 ) -> MatchedDocSet {
   let total_docs = n.manifest.num_docs
   let tomb = tombstones_of(n)
+  if n.manifest.segments.length() > 1 {
+    prewarm_seg_metas(n)
+  }
   let seg_bitsets : Map[String, BitSet] = Map([])
   let allowed_ids : Set[UInt64] = Set([])
   let mut total_matched = 0

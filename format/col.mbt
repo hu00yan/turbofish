@@ -32,6 +32,9 @@ pub const COL_MAGIC : String = "SPNDCOL1"
 pub const VEC_MAGIC : String = "SPNDVEC1"
 
 ///|
+pub const CLZ4_MAGIC : String = "CLZ4"
+
+///|
 pub const DT_U64 : Int = 1
 
 ///|
@@ -141,9 +144,60 @@ fn encode_col_str_dict(arr : Array[String]) -> Bytes? {
 }
 
 ///|
+fn is_clz4_block(bs : Bytes) -> Bool {
+  bs.length() >= 4 &&
+  bs[0] == b'C' &&
+  bs[1] == b'L' &&
+  bs[2] == b'Z' &&
+  bs[3] == b'4'
+}
+
+///|
+/// 压缩数据块：magic "CLZ4" + orig_len u32 LE + LZ4 负载；
+/// 若压缩后体积不小于原始大小（不可压缩），自动回退为原始字节。
+pub fn encode_compressed_block(raw : Bytes) -> Bytes {
+  if raw.length() == 0 {
+    return raw
+  }
+  let comp = @core.lz4_compress(raw)
+  if 8 + comp.length() >= raw.length() {
+    return raw
+  }
+  let b = Buffer(size_hint=8 + comp.length())
+  b.write_string_utf8(CLZ4_MAGIC)
+  b.write_uint_le(raw.length().reinterpret_as_uint())
+  b.write_bytes(comp.exact_view())
+  b.to_bytes()
+}
+
+///|
+/// 解压数据块：若以 "CLZ4" 开头则按 LZ4 解压并校验长度，否则视为未压缩回退块原样返回。
+pub fn decode_compressed_block(bs : Bytes) -> Bytes raise @core.SpndError {
+  if !is_clz4_block(bs) {
+    return bs
+  }
+  if bs.length() < 8 {
+    raise @core.Truncated("clz4 header")
+  }
+  let orig_len = @core.read_i32_le(bs, 4)
+  if orig_len < 0 {
+    raise @core.Corrupt("clz4 orig_len")
+  }
+  let payload_buf = Buffer(size_hint=bs.length() - 8)
+  payload_buf.write_bytes(bs.exact_view(start=8, end=bs.length()))
+  match @core.lz4_decompress(payload_buf.to_bytes(), orig_len) {
+    Some(out) => out
+    None => raise @core.Corrupt("clz4 decompress failed")
+  }
+}
+
+///|
 /// 普通（非字典）字符串列编码（flags=0）：(count+1) offsets + UTF-8 data。
-/// `use_dict_cols=false` 的默认路径用这个。
-pub fn encode_col_str_plain(arr : Array[String]) -> Bytes {
+/// `use_dict_cols=false` 的默认路径用这个；可选 `compress=true` 走 CLZ4 块压缩。
+pub fn encode_col_str_plain(
+  arr : Array[String],
+  compress? : Bool = false,
+) -> Bytes {
   let datas = Buffer()
   let offs = Buffer()
   let mut total = 0
@@ -158,7 +212,12 @@ pub fn encode_col_str_plain(arr : Array[String]) -> Bytes {
   write_col_header(b, DT_STR, 0, arr.length(), total)
   b.write_bytes(offs.to_bytes().exact_view())
   b.write_bytes(datas.to_bytes().exact_view())
-  b.to_bytes()
+  let out = b.to_bytes()
+  if compress {
+    encode_compressed_block(out)
+  } else {
+    out
+  }
 }
 
 ///|
@@ -194,7 +253,7 @@ pub fn is_bitmap_bool(bs : Bytes) -> Bool {
 }
 
 ///|
-pub fn encode_col(cd : ColData) -> Bytes {
+pub fn encode_col(cd : ColData, compress? : Bool = false) -> Bytes {
   let b = Buffer()
   match cd {
     ColU64(arr) => {
@@ -247,7 +306,12 @@ pub fn encode_col(cd : ColData) -> Bytes {
     }
     ColVec(dim, data) => encode_vec_into(b, dim, data, false)
   }
-  b.to_bytes()
+  let out = b.to_bytes()
+  if compress {
+    encode_compressed_block(out)
+  } else {
+    out
+  }
 }
 
 ///|
@@ -284,6 +348,7 @@ pub fn encode_vec_col(dim : Int, data : Array[Float], use_f16 : Bool) -> Bytes {
 
 ///|
 pub fn decode_col(bs : Bytes) -> ColData raise @core.SpndError {
+  let bs = if is_clz4_block(bs) { decode_compressed_block(bs) } else { bs }
   @core.check_magic(bs, COL_MAGIC)
   let fa = bs.to_fixedarray()
   let dtype8 = match bs.get(8) {
@@ -406,6 +471,7 @@ pub fn decode_col(bs : Bytes) -> ColData raise @core.SpndError {
 pub fn decode_col_dict(
   bs : Bytes,
 ) -> (Array[String], Array[UInt16]) raise @core.SpndError {
+  let bs = if is_clz4_block(bs) { decode_compressed_block(bs) } else { bs }
   @core.check_magic(bs, COL_MAGIC)
   let dtype8 = match bs.get(8) {
     Some(x) => x.to_int()

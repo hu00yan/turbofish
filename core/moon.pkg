@@ -4,10 +4,12 @@ import {
 
 options(
   targets: {
+    "compress_native.mbt": [ "native", "llvm" ],
+    "compress_stub.mbt": [ "js", "wasm", "wasm-gc" ],
     "entropy_native.mbt": [ "native", "llvm" ],
     "entropy_stub.mbt": [ "js", "wasm", "wasm-gc" ],
     "vecmath_native.mbt": [ "native", "llvm" ],
     "vecmath_stub.mbt": [ "js", "wasm", "wasm-gc" ],
   },
-  "native-stub": [ "entropy.c", "vec_simd.c" ],
+  "native-stub": [ "compress.c", "entropy.c", "vec_simd.c" ],
 )

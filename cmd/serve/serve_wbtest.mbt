@@ -85,7 +85,7 @@ async test "cmd/serve: namespace state has no write engine and reads stay on bui
       public: true,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
   let head = match @store.read_head_pointer(store, ns) {
     Some(h) => h
     None => @store.read_head(store, ns, "")
@@ -422,7 +422,7 @@ async test "cmd/serve: Enriched query results payload contract" {
       public: false,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   let n = @query.open(store, ns)
   let qres = @query.bm25_search(n, "storage", 5, None)
@@ -639,7 +639,7 @@ async test "cmd/serve: delete_by_filter write path" {
       public: false,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   let n_before = @query.open(store, ns)
   assert_eq(@query.count_docs(n_before, None), 3)
@@ -698,7 +698,7 @@ async test "cmd/serve: namespace copy and branch" {
       public: true,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   // 执行 copy
   copy_namespace_data(store, src_ns, dest_ns)
@@ -746,7 +746,7 @@ async test "cmd/serve: sum_field aggregation" {
       public: true,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   let n = @query.open(store, ns)
   // 无 filter：全部 ts 求和 (10 + 25 + 40 = 75)
@@ -786,7 +786,7 @@ async test "cmd/serve: partial update patch_rows without resending vector" {
       public: false,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   // 1. Partial update: patch category, ts, public without resending vector
   let patches : Array[RowPatch] = [
@@ -991,7 +991,7 @@ async test "cmd/serve: cold-start warms all segments and subsequent queries acro
       public: true,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   // Cold start: get_or_load_ns_state opens snapshot, pre-warms centroids, global IVF parts and all segment caches
   let state = get_or_load_ns_state(store, ns)
@@ -1050,7 +1050,7 @@ async test "cmd/serve: 3-tier coordinator and worker pool cache dispatching" {
       public: true,
     },
   ]
-  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
 
   let coord = get_coordinator(store)
   let state = get_or_load_ns_state(store, ns)

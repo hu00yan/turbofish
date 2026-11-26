@@ -81,3 +81,155 @@ impl ObjectStore with fn put_many(
 }
 
 pub extend MemStore with BatchStore::{get_many, get_range_many}
+
+///|
+/// 将同一对象上的多个 `(offset, length)` 范围请求按 `offset` 排序并合并为更少、更大的
+/// `(offset, length)` 区间：相邻区间间隔 `<= max_gap` 且合并后总跨度 `<= max_span` 时合并。
+pub fn coalesce_ranges(
+  ranges : Array[(Int, Int)],
+  max_gap? : Int = 65536,
+  max_span? : Int = 4194304,
+) -> Array[(Int, Int)] {
+  let valid : Array[(Int, Int)] = Array(capacity=ranges.length())
+  for r in ranges {
+    let off = if r.0 < 0 { 0 } else { r.0 }
+    let len = r.1
+    if len > 0 {
+      valid.push((off, off + len))
+    }
+  }
+  if valid.is_empty() {
+    return []
+  }
+  valid.sort_by(fn(a, b) {
+    let c = a.0.compare(b.0)
+    if c != 0 {
+      c
+    } else {
+      a.1.compare(b.1)
+    }
+  })
+  let out : Array[(Int, Int)] = Array()
+  let mut cur_start = valid[0].0
+  let mut cur_end = valid[0].1
+  for i in 1..<valid.length() {
+    let (ns, ne) = valid[i]
+    let next_end = if ne > cur_end { ne } else { cur_end }
+    if ns - cur_end <= max_gap && next_end - cur_start <= max_span {
+      cur_end = next_end
+    } else {
+      out.push((cur_start, cur_end - cur_start))
+      cur_start = ns
+      cur_end = ne
+    }
+  }
+  out.push((cur_start, cur_end - cur_start))
+  out
+}
+
+///|
+/// 对 `(key, offset, length)` 批量 Range 请求按 key 分组并合并邻近区间，
+/// 再通过 `ObjectStore::get_range_many` 一次发出，并将子区间切片还原到原下标顺序。
+pub async fn[S : ObjectStore] get_range_many_coalesced(
+  store : S,
+  ranges : Array[(String, Int, Int)],
+  max_gap? : Int = 65536,
+  max_span? : Int = 4194304,
+) -> Array[Bytes?] {
+  let out : Array[Bytes?] = Array(capacity=ranges.length())
+  for _ in 0..<ranges.length() {
+    out.push(None)
+  }
+  if ranges.is_empty() {
+    return out
+  }
+  // 按 key 分组，保留原始下标
+  let by_key : Map[String, Array[(Int, Int, Int)]] = Map([])
+  let key_order : Array[String] = Array()
+  for i in 0..<ranges.length() {
+    let (k, off, len) = ranges[i]
+    let lo = if off < 0 { 0 } else { off }
+    match by_key.get(k) {
+      Some(arr) => arr.push((lo, len, i))
+      None => {
+        key_order.push(k)
+        by_key.set(k, [(lo, len, i)])
+      }
+    }
+  }
+  let merged_reqs : Array[(String, Int, Int)] = Array()
+  let merged_groups : Array[(Int, Array[(Int, Int, Int)])] = Array()
+  for k in key_order {
+    let items = match by_key.get(k) {
+      Some(a) => a
+      None => continue
+    }
+    let non_empty : Array[(Int, Int, Int)] = Array()
+    for it in items {
+      if it.1 <= 0 {
+        // len <= 0 仍按单键语义处理（需探测 key 是否存在）
+        merged_reqs.push((k, it.0, 0))
+        merged_groups.push((it.0, [it]))
+      } else {
+        non_empty.push(it)
+      }
+    }
+    if non_empty.is_empty() {
+      continue
+    }
+    non_empty.sort_by(fn(a, b) {
+      let c = a.0.compare(b.0)
+      if c != 0 {
+        c
+      } else {
+        a.1.compare(b.1)
+      }
+    })
+    let mut cur_start = non_empty[0].0
+    let mut cur_end = non_empty[0].0 + non_empty[0].1
+    let mut cur_items : Array[(Int, Int, Int)] = [non_empty[0]]
+    for i in 1..<non_empty.length() {
+      let it = non_empty[i]
+      let ns = it.0
+      let ne = ns + it.1
+      let next_end = if ne > cur_end { ne } else { cur_end }
+      if ns - cur_end <= max_gap && next_end - cur_start <= max_span {
+        cur_end = next_end
+        cur_items.push(it)
+      } else {
+        merged_reqs.push((k, cur_start, cur_end - cur_start))
+        merged_groups.push((cur_start, cur_items))
+        cur_start = ns
+        cur_end = ne
+        cur_items = [it]
+      }
+    }
+    merged_reqs.push((k, cur_start, cur_end - cur_start))
+    merged_groups.push((cur_start, cur_items))
+  }
+  let fetched = ObjectStore::get_range_many(store, merged_reqs)
+  for gi in 0..<merged_groups.length() {
+    let (span_start, items) = merged_groups[gi]
+    match fetched[gi] {
+      None => ()
+      Some(buf) =>
+        for it in items {
+          let (req_off, req_len, orig_idx) = it
+          if req_len <= 0 {
+            out[orig_idx] = Some(Bytes::make(0, b'\x00'))
+          } else {
+            let rel_lo = req_off - span_start
+            let rel_hi = rel_lo + req_len
+            let clamped_lo = if rel_lo < 0 { 0 } else if rel_lo > buf.length() { buf.length() } else { rel_lo }
+            let clamped_hi = if rel_hi > buf.length() { buf.length() } else { rel_hi }
+            if clamped_hi <= clamped_lo {
+              out[orig_idx] = Some(Bytes::make(0, b'\x00'))
+            } else {
+              out[orig_idx] = Some(buf[clamped_lo:clamped_hi].to_owned())
+            }
+          }
+        }
+    }
+  }
+  out
+}

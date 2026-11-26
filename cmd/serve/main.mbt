@@ -205,6 +205,7 @@ pub(all) enum AnyStore {
   S3Async(@s3client.S3Client)
   Sim(@simstore.SimStore)
   Chaos(@simstore.ChaosStore[@simstore.SimStore])
+  NvmeCache(@store.NvmeBlockCache[AnyStore])
 }
 
 // ---------- io_uring 完成引擎（FsStore 读路径） ----------
@@ -293,6 +294,7 @@ async fn raw_get(store : AnyStore, key : String) -> Bytes? {
     S3Async(s) => @s3client.S3Client::get(s, key)
     Sim(s) => s.get(key)
     Chaos(s) => s.get(key)
+    NvmeCache(c) => @store.ObjectStore::get(c, key)
   }
 }
 
@@ -312,6 +314,7 @@ async fn raw_get_range(
     S3Async(s) => @s3client.S3Client::get_range(s, key, offset, len)
     Sim(s) => s.get_range(key, offset, len)
     Chaos(s) => s.get_range(key, offset, len)
+    NvmeCache(c) => @store.ObjectStore::get_range(c, key, offset, len)
   }
 }
 
@@ -322,6 +325,7 @@ async fn raw_list(store : AnyStore, prefix : String) -> Array[String] {
     S3Async(s) => @s3client.S3Client::list(s, prefix)
     Sim(s) => s.list(prefix)
     Chaos(s) => s.list(prefix)
+    NvmeCache(c) => @store.ObjectStore::list(c, prefix)
   }
 }
 
@@ -332,6 +336,7 @@ async fn raw_head_version(store : AnyStore, key : String) -> String? {
     S3Async(s) => @s3client.S3Client::head_version(s, key)
     Sim(s) => s.head_version(key)
     Chaos(s) => s.head_version(key)
+    NvmeCache(c) => @store.ObjectStore::head_version(c, key)
   }
 }
 
@@ -352,6 +357,7 @@ async fn raw_get_many(store : AnyStore, keys : Array[String]) -> Array[Bytes?] {
     }
     Sim(s) => @store.ObjectStore::get_many(s, keys)
     Chaos(s) => @store.ObjectStore::get_many(s, keys)
+    NvmeCache(c) => @store.ObjectStore::get_many(c, keys)
   }
 }
 
@@ -401,6 +407,7 @@ async fn raw_get_range_many(
     S3Async(s) => @s3client.S3Client::get_range_many(s, ranges)
     Sim(s) => @store.ObjectStore::get_range_many(s, ranges)
     Chaos(s) => @store.ObjectStore::get_range_many(s, ranges)
+    NvmeCache(c) => @store.ObjectStore::get_range_many(c, ranges)
   }
 }
 
@@ -601,6 +608,7 @@ pub impl @store.ObjectStore for AnyStore with put(self, key, bs) {
     S3Async(s) => @s3client.S3Client::put(s, key, bs)
     Sim(s) => s.put(key, bs)
     Chaos(s) => s.put(key, bs)
+    NvmeCache(c) => @store.ObjectStore::put(c, key, bs)
   }
   meta_put(key, bs)
 }
@@ -615,6 +623,7 @@ pub impl @store.ObjectStore for AnyStore with put_many(self, items) {
     S3Async(s) => @s3client.S3Client::put_many(s, items)
     Sim(s) => @store.ObjectStore::put_many(s, items)
     Chaos(s) => @store.ObjectStore::put_many(s, items)
+    NvmeCache(c) => @store.ObjectStore::put_many(c, items)
   }
   for kv in items {
     meta_put(kv.0, kv.1)
@@ -633,6 +642,7 @@ pub impl @store.ObjectStore for AnyStore with put_if_match(
     S3Async(s) => @s3client.S3Client::put_if_match(s, key, bs, expected)
     Sim(s) => s.put_if_match(key, expected, bs)
     Chaos(s) => s.put_if_match(key, expected, bs)
+    NvmeCache(c) => @store.ObjectStore::put_if_match(c, key, expected, bs)
   }
   if ok {
     meta_put(key, bs)
@@ -712,6 +722,7 @@ pub impl @store.ObjectStore for AnyStore with delete(self, key) {
     S3Async(s) => @s3client.S3Client::delete(s, key)
     Sim(s) => s.delete(key)
     Chaos(s) => s.delete(key)
+    NvmeCache(c) => @store.ObjectStore::delete(c, key)
   }
   meta_delete(key)
 }
@@ -845,12 +856,29 @@ fn configure_chaos_store(
 }
 
 ///|
+/// 当 `SPND_CACHE_DIR` 非空时启用本地 NVMe 块/范围缓存；未设置时默认禁用。
+fn wrap_nvme_cache(inner : AnyStore) -> AnyStore {
+  match @env.get_env_var("SPND_CACHE_DIR") {
+    Some(dir) => {
+      let trimmed = dir.trim().to_owned()
+      if trimmed == "" {
+        inner
+      } else {
+        let max_mb = env_int("SPND_CACHE_MAX_MB", 1024, 1)
+        NvmeCache(@store.NvmeBlockCache::new(inner, trimmed, max_mb))
+      }
+    }
+    None => inner
+  }
+}
+
+///|
 /// 构造存储后端。
 /// `SPND_STORE=fs:PATH`（默认）| `s3`（AWS_*/S3_* 环境变量）| `sim` | `chaos[:rules]`（或 `SPND_CHAOS=1`）。
 pub fn make_store() -> AnyStore raise @core.SpndError {
   let spec = env_or("SPND_STORE", "fs:/tmp/spnd-data")
   if spec.has_prefix("fs:") {
-    return FS(@fsstore.FsStore::new(spec[3:].to_owned()))
+    return wrap_nvme_cache(FS(@fsstore.FsStore::new(spec[3:].to_owned())))
   }
   if spec == "s3" {
     let endpoint = env_or(
@@ -871,14 +899,16 @@ pub fn make_store() -> AnyStore raise @core.SpndError {
       env_or("S3_SECRET_KEY", "minioadmin"),
     )
     let inflight = env_int("SPND_S3_MAX_INFLIGHT", 32, 1)
-    return S3Async(
-      @s3client.S3Client::new(
-        endpoint,
-        bucket,
-        region,
-        access_key,
-        secret_key,
-        max_inflight=inflight,
+    return wrap_nvme_cache(
+      S3Async(
+        @s3client.S3Client::new(
+          endpoint,
+          bucket,
+          region,
+          access_key,
+          secret_key,
+          max_inflight=inflight,
+        ),
       ),
     )
   }
@@ -887,7 +917,7 @@ pub fn make_store() -> AnyStore raise @core.SpndError {
     let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(seed))
     let chaos = @simstore.ChaosStore::new(sim, seed.to_uint64())
     configure_chaos_store(chaos, spec)
-    return Chaos(chaos)
+    return wrap_nvme_cache(Chaos(chaos))
   }
   if spec == "sim" || spec.has_prefix("sim:") {
     let seed = parse_sim_seed()
@@ -896,9 +926,9 @@ pub fn make_store() -> AnyStore raise @core.SpndError {
     if env_or("SPND_CHAOS", "0") == "1" {
       let chaos = @simstore.ChaosStore::new(sim, seed.to_uint64())
       configure_chaos_store(chaos, "")
-      return Chaos(chaos)
+      return wrap_nvme_cache(Chaos(chaos))
     }
-    return Sim(sim)
+    return wrap_nvme_cache(Sim(sim))
   }
   raise @core.Corrupt("SPND_STORE must be fs:PATH, s3, sim, or chaos, got \{spec}")
 }
@@ -2368,6 +2398,16 @@ async fn handle_query(
   body : String,
   conn : @http.ServerConnection,
 ) -> Unit raise {
+  let resp = execute_query_json(store, ns, body)
+  respond(conn, 200, resp)
+}
+
+///|
+async fn execute_query_json(
+  store : AnyStore,
+  ns : String,
+  body : String,
+) -> String raise {
   let j = @json.parse(body) catch {
     _ => raise @core.Corrupt("body is not valid JSON")
   }
@@ -2588,8 +2628,7 @@ async fn handle_query(
       out.set("aggregations", Json::object(agg_map))
     }
     out.set("rows", Json::array([]))
-    respond(conn, 200, Json::object(out).stringify())
-    return
+    return Json::object(out).stringify()
   }
   let fetch_k = top_k + offset
   let has_hybrid_opts = rank_constant is Some(_) ||
@@ -2654,7 +2693,7 @@ async fn handle_query(
   let out : Map[String, Json] = Map([])
   out.set("rows", Json::array(rows_json))
   out.set("count", Json::number(rows_json.length().to_double()))
-  respond(conn, 200, Json::object(out).stringify())
+  Json::object(out).stringify()
 }
 
 // ---------- 写路径：每 namespace 组提交（Group Commit） ----------
@@ -3032,40 +3071,57 @@ async fn forward_to_owner(
 }
 
 ///|
-/// `consistency=strong` 时用 metad 的 bundle 对账 head（单次 RTT）：
-/// 服务端 304 表示没变；否则用返回的 head 刷新进程内快照。
+/// `consistency=strong` 时对账 head：
+/// - 启用 metad 时用 metad 的 bundle 对账 head（单次 RTT，304 表示没变）；
+/// - 未启用 metad 时直接读取后端存储 `_head_ptr`（绕过本地缓存 TTL），
+///   保证外部/跨进程新提交的 head 立刻可见。
 async fn reconcile_head_with_metad(
   store : AnyStore,
   ns : String,
   state : NamespaceState,
 ) -> Unit {
-  if !meta_enabled() {
-    return
-  }
-  let client = match meta_client.val {
-    Some(c) => c
-    None => return
-  }
-  let known : String? = if state.build_head == "" {
-    None
-  } else {
-    Some(state.build_head)
-  }
-  let r = (client.get_bundle(ns, known_head=known)) catch {
-    _ => return
-  }
-  match r {
-    @meta.BundleResult::NotModified => ()
-    @meta.BundleResult::Bundle(head, _ns_json) =>
-      if head != "" && head != state.build_head {
-        let man = (store.get("\{ns}/_manifest/\{head}.json")) catch {
-          _ => None
+  if meta_enabled() {
+    match meta_client.val {
+      Some(client) => {
+        let known : String? = if state.build_head == "" {
+          None
+        } else {
+          Some(state.build_head)
         }
-        match man {
-          Some(_) => state.update_after_write(store, ns, head)
-          None => ()
+        let r = (client.get_bundle(ns, known_head=known)) catch {
+          _ => return
+        }
+        match r {
+          @meta.BundleResult::NotModified => return
+          @meta.BundleResult::Bundle(head, _ns_json) => {
+            if head != "" && head != state.build_head {
+              let man = (store.get("\{ns}/_manifest/\{head}.json")) catch {
+                _ => None
+              }
+              match man {
+                Some(_) => state.update_after_write(store, ns, head)
+                None => ()
+              }
+            }
+            return
+          }
         }
       }
+      None => ()
+    }
+  }
+  let head = match @store.read_head_pointer(store, ns) {
+    Some(ptr) => if ptr != "" { ptr } else { state.build_head }
+    None => @store.read_head(store, ns, state.build_head)
+  }
+  if head != "" && head != state.build_head {
+    let man = (store.get("\{ns}/_manifest/\{head}.json")) catch {
+      _ => None
+    }
+    match man {
+      Some(_) => state.update_after_write(store, ns, head)
+      None => ()
+    }
   }
 }
 
@@ -3812,6 +3868,7 @@ fn store_kind(store : AnyStore) -> String {
     S3Async(_) => "s3(async)"
     Sim(_) => "sim"
     Chaos(_) => "chaos"
+    NvmeCache(c) => "nvme(" + store_kind(c.inner_store()) + ")"
   }
 }
 

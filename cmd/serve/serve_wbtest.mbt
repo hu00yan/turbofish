@@ -1084,3 +1084,70 @@ async test "cmd/serve: 3-tier coordinator and worker pool cache dispatching" {
   assert_eq(res_hybrid.length() >= 1, true)
   assert_eq(res_hybrid[0].id, 100UL)
 }
+
+///|
+async test "cmd/serve: per-query consistency strong sees newly committed head within TTL" {
+  reset_coordinator_for_test()
+  let sim_cfg = @simstore.SimConfig::aws_default(1201U)
+  let sim = @simstore.SimStore::new(sim_cfg)
+  let store : AnyStore = Sim(sim)
+  let ns = "test_serve_strong_consistency"
+  let dim = 4
+
+  // 1. 写入初始文档并加载 NamespaceState（缓存 head1）
+  let cfg = @build.BuildConfig::single_copy(ns)
+  @build.ingest(
+    store,
+    { ..cfg, vector_dim: dim, global_vec_parts: true },
+    [
+      {
+        id: 1UL,
+        text: "consistency probe alpha",
+        vector: [1.0, 0.0, 0.0, 0.0],
+        category: "v1",
+        ts: 100L,
+        public: true,
+      },
+    ],
+  )
+  let resp1 = execute_query_json(
+    store,
+    ns,
+    "{\"text\":\"consistency\",\"top_k\":10}",
+  )
+  assert_eq(resp1.contains("\"id\":1"), true)
+
+  // 2. 绕过本进程 NamespaceState，直接在底层存储提交新 head2（模拟跨进程/外部写入）
+  @build.ingest(
+    store,
+    { ..cfg, vector_dim: dim, global_vec_parts: true },
+    [
+      {
+        id: 2UL,
+        text: "consistency probe beta",
+        vector: [0.0, 1.0, 0.0, 0.0],
+        category: "v2",
+        ts: 200L,
+        public: true,
+      },
+    ],
+  )
+
+  // 3. eventual（及默认）走进程内缓存，在 TTL 内看不到新提交的 doc 2
+  let resp_eventual = execute_query_json(
+    store,
+    ns,
+    "{\"text\":\"consistency\",\"top_k\":10,\"consistency\":\"eventual\"}",
+  )
+  assert_eq(resp_eventual.contains("\"id\":1"), true)
+  assert_eq(resp_eventual.contains("\"id\":2"), false)
+
+  // 4. strong 绕过缓存 TTL 检查 _head_ptr，立即看到新提交的 doc 2
+  let resp_strong = execute_query_json(
+    store,
+    ns,
+    "{\"text\":\"consistency\",\"top_k\":10,\"consistency\":\"strong\"}",
+  )
+  assert_eq(resp_strong.contains("\"id\":1"), true)
+  assert_eq(resp_strong.contains("\"id\":2"), true)
+}

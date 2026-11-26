@@ -1548,6 +1548,7 @@ async test "single-copy global parts store normalized vectors" {
   let store = WbStore::new()
   let cfg = {
     ..BuildConfig::single_copy("b1norm"),
+    global_vec_parts: true,
     segment_rows: 8,
     nlist: 4,
     use_f16: false,
@@ -1599,6 +1600,7 @@ async test "compact rejects missing global part instead of zero-filling" {
   let store = WbStore::new()
   let cfg = {
     ..BuildConfig::single_copy("b1miss"),
+    global_vec_parts: true,
     segment_rows: 8,
     nlist: 4,
     use_f16: false,
@@ -1752,6 +1754,7 @@ async test "gc grace anchors at replacement time, not creation time" {
   let store = WbStore::new()
   let cfg = {
     ..BuildConfig::single_copy("b1gca"),
+    global_vec_parts: true,
     segment_rows: 8,
     nlist: 4,
     use_f16: false,
@@ -2444,6 +2447,7 @@ async test "S2b delete_docs preserves global delta chain" {
   let store = WbStore::new()
   let cfg = {
     ..BuildConfig::single_copy("b1delchain"),
+    global_vec_parts: true,
     segment_rows: 8,
     nlist: 4,
     use_f16: false,

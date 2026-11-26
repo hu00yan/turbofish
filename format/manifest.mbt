@@ -175,8 +175,10 @@ pub fn ManifestData::to_json(self : ManifestData) -> Json {
     segs.push(Json::object(sm))
   }
   let dels : Array[Json] = Array()
-  for d in self.deleted {
-    dels.push(Json::number(d.to_double()))
+  if self.deleted_roar is None {
+    for d in self.deleted {
+      dels.push(Json::number(d.to_double()))
+    }
   }
   let m : Map[String, Json] = Map([])
   m.set("id", Json::string(self.id))
@@ -231,8 +233,12 @@ pub fn manifest_from_json(j : Json) -> ManifestData raise @core.SpndError {
     })
   }
   let dels : Array[UInt64] = Array()
-  for dj in jarr(jfield(m, "deleted")) {
-    dels.push(jnum(dj).to_uint64())
+  match m.get("deleted") {
+    Some(Array(a)) =>
+      for dj in a {
+        dels.push(jnum(dj).to_uint64())
+      }
+    _ => ()
   }
   {
     id: jstr_at(m, "id"),

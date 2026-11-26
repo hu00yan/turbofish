@@ -47,6 +47,11 @@ const BACKOFF_BASE_MS : Int = 50
 
 const BACKOFF_CAP_MS : Int = 2000
 
+pub struct ClientLeaseHandler {
+  acquire_fn : (String, String, Int64) -> Bool
+  release_fn : (String, String) -> Bool
+}
+
 ///|
 /// 异步 S3 客户端
 pub struct S3Client {
@@ -61,6 +66,9 @@ pub struct S3Client {
   slots : Array[S3Slot]
   mut next_slot : Int
   pick : @async.Mutex
+  mut conditional_writes_supported : Bool
+  mut lease_coordinator : ClientLeaseHandler?
+  mut owner_id : String
 }
 
 ///|
@@ -101,7 +109,46 @@ pub fn S3Client::new(
     slots,
     next_slot: 0,
     pick: @async.Mutex::Mutex(),
+    conditional_writes_supported: true,
+    lease_coordinator: None,
+    owner_id: "s3client-default",
   }
+}
+
+///|
+pub fn S3Client::set_conditional_writes_supported(
+  self : S3Client,
+  supported : Bool,
+) -> Unit {
+  self.conditional_writes_supported = supported
+}
+
+///|
+pub fn S3Client::conditional_writes_supported(self : S3Client) -> Bool {
+  self.conditional_writes_supported
+}
+
+///|
+pub fn[L : @s3store.LeaseCoordinator] S3Client::set_lease_coordinator(
+  self : S3Client,
+  coordinator : L,
+  owner_id~ : String = "s3client-default",
+) -> Unit {
+  self.lease_coordinator = Some({
+    acquire_fn: fn(k, o, ttl) { coordinator.acquire(k, o, ttl) },
+    release_fn: fn(k, o) { coordinator.release(k, o) },
+  })
+  self.owner_id = owner_id
+}
+
+///|
+pub fn[L : @s3store.LeaseCoordinator] S3Client::with_lease_coordinator(
+  self : S3Client,
+  coordinator : L,
+  owner_id~ : String = "s3client-default",
+) -> S3Client {
+  self.set_lease_coordinator(coordinator, owner_id~)
+  self
 }
 
 ///|
@@ -577,28 +624,79 @@ pub async fn S3Client::put(
 /// 条件写（CAS）：
 /// - `expected=None` → `If-None-Match: *`（仅当对象不存在时创建）
 /// - `expected=Some(v)` → `If-Match: <v>`（仅当当前版本为 v 时更新）
-/// 200/204 → true；409/412 → false；其他非 2xx → raise。
+/// 200/204 → true；409/412 → false；
+/// 若服务端返回 501/400（如部分 MinIO/旧 S3 兼容实现）且配置了 `lease_coordinator`，
+/// 则自动降级为 lease 仲裁（与 `S3Store::put_if_match_lease` 对齐）；其他非 2xx → raise。
 pub async fn S3Client::put_if_match(
   self : S3Client,
   key : String,
   body : Bytes,
   expected : String?,
 ) -> Bool {
-  let r = self.send(fn() {
-    match expected {
-      None => self.build_put(key, body, None, Some("*"))
-      Some(v) => self.build_put(key, body, Some(v), None)
+  if self.conditional_writes_supported {
+    let r = self.send(fn() {
+      match expected {
+        None => self.build_put(key, body, None, Some("*"))
+        Some(v) => self.build_put(key, body, Some(v), None)
+      }
+    })
+    if is_ok_status(r.status) {
+      true
+    } else if r.status == 409 || r.status == 412 {
+      false
+    } else if (r.status == 501 || r.status == 400) &&
+      self.lease_coordinator is Some(_) {
+      self.conditional_writes_supported = false
+      self.put_if_match_lease(key, body, expected)
+    } else {
+      raise S3ClientError::HttpStatus(
+        r.status,
+        describe_status("PUT(if-match) " + key, r),
+      )
     }
-  })
-  if is_ok_status(r.status) {
-    true
-  } else if r.status == 409 || r.status == 412 {
-    false
   } else {
-    raise S3ClientError::HttpStatus(
-      r.status,
-      describe_status("PUT(if-match) " + key, r),
-    )
+    self.put_if_match_lease(key, body, expected)
+  }
+}
+
+///|
+async fn S3Client::put_if_match_lease(
+  self : S3Client,
+  key : String,
+  body : Bytes,
+  expected : String?,
+) -> Bool {
+  match self.lease_coordinator {
+    None => false
+    Some(coord) => {
+      if !(coord.acquire_fn)(key, self.owner_id, 30000L) {
+        return false
+      }
+      let res = try {
+        let cur_ver = self.head_version(key)
+        let matched = match expected {
+          None => cur_ver is None
+          Some(exp) =>
+            match cur_ver {
+              Some(v) => v == exp
+              None => false
+            }
+        }
+        if !matched {
+          Ok(false)
+        } else {
+          let r = self.send(fn() { self.build_put(key, body, None, None) })
+          Ok(is_ok_status(r.status))
+        }
+      } catch {
+        e => Err(e)
+      }
+      let _ = (coord.release_fn)(key, self.owner_id)
+      match res {
+        Ok(ok) => ok
+        Err(e) => raise e
+      }
+    }
   }
 }
 

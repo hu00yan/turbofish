@@ -170,12 +170,12 @@ pub fn BuildConfig::with_distance_metric(
 }
 
 ///|
-/// 单副本推荐配置：全局 IVF（向量只存一份）+ 写入归一化（IVF 扫描 dot）+
-/// FTS Bloom。适合新 namespace；旧 namespace 可继续用 default 兼容布局。
+/// 单副本推荐配置：段内本地自适应 IVF（向量随 segment.slab 单文件自包含，L0 刷盘 1-2 PUT）
+/// + 写入归一化（IVF 扫描 dot）+ FTS Bloom。
 pub fn BuildConfig::single_copy(ns : String) -> BuildConfig {
   {
     ..BuildConfig::default(ns),
-    global_vec_parts: true,
+    global_vec_parts: false,
     normalize_vecs: true,
     write_fts_bloom: true,
   }

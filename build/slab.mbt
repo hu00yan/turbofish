@@ -33,7 +33,7 @@ pub fn SlabBuilder::add(
 ///|
 pub fn SlabBuilder::build(
   self : SlabBuilder,
-  index_at_end~ : Bool = true,
+  index_at_end~ : Bool = false,
 ) -> (Bytes, @format.SlabIndex) {
   @format.encode_slab(self.components, index_at_end~)
 }
@@ -211,7 +211,8 @@ pub fn build_segment_slab(
   start : Int,
   end : Int,
   seg_id~ : String,
-  index_at_end~ : Bool = true,
+  index_at_end~ : Bool = false,
+  local_ivf~ : Bool = false,
 ) -> (Bytes, Bytes, @format.SegmentMeta) {
   let n = end - start
   let dim = docs[start].vector.length()
@@ -356,8 +357,35 @@ pub fn build_segment_slab(
   // 9. Vector partitions (if not global)
   let partitions : Array[Json] = Array()
   if !use_global {
-    let k = cent.k()
-    let adim = if cent.dim > 0 { cent.dim } else { dim }
+    let part_cent : @format.Centroids = if local_ivf && n > 0 && dim > 0 {
+      let r = n.to_double().sqrt().to_int()
+      let local_nlist = if r < 4 { 4 } else if r > 256 { 256 } else { r }
+      let seg_docs : Array[@core.Doc] = Array(capacity=n)
+      for i in start..<end {
+        seg_docs.push(docs[i])
+      }
+      let lc = train_centroids(
+        seg_docs,
+        local_nlist,
+        8,
+        cfg.distance_metric == "euclidean",
+      )
+      if lc.k() > 0 {
+        components.push(
+          @format.SlabComponentPayload::new(
+            "vec/centroids",
+            @format.encode_centroids(lc),
+            lc.k(),
+          ),
+        )
+      }
+      lc
+    } else {
+      cent
+    }
+    let k = part_cent.k()
+    let adim = if part_cent.dim > 0 { part_cent.dim } else { dim }
+    let euclidean = cfg.distance_metric == "euclidean"
     let part_rows : Array[Array[Int]] = Array(capacity=k)
     for _ in 0..<k {
       part_rows.push(Array())
@@ -366,9 +394,17 @@ pub fn build_segment_slab(
       for r in 0..<n {
         let v = docs[start + r].vector
         let mut best = 0
-        let mut best_d = @core.cosine_dist_f32(v, 0, cent.data, 0, adim)
+        let mut best_d = if euclidean {
+          @core.l2sq_f32(v, 0, part_cent.data, 0, adim)
+        } else {
+          @core.cosine_dist_f32(v, 0, part_cent.data, 0, adim)
+        }
         for c in 1..<k {
-          let d = @core.cosine_dist_f32(v, 0, cent.data, c * adim, adim)
+          let d = if euclidean {
+            @core.l2sq_f32(v, 0, part_cent.data, c * adim, adim)
+          } else {
+            @core.cosine_dist_f32(v, 0, part_cent.data, c * adim, adim)
+          }
           if d < best_d {
             best_d = d
             best = c
@@ -477,10 +513,25 @@ pub fn build_segment_slab(
     mj.set("vec_normalized", Json::boolean(true))
   }
   let bs_meta = json_bytes(Json::object(mj))
-  components.push(@format.SlabComponentPayload::new("meta", bs_meta, 1))
+  let ordered_components : Array[@format.SlabComponentPayload] = if !index_at_end {
+    let out : Array[@format.SlabComponentPayload] = Array(
+      capacity=components.length() + 1,
+    )
+    out.push(@format.SlabComponentPayload::new("meta", bs_meta, 1))
+    for c in components {
+      out.push(c)
+    }
+    out
+  } else {
+    components.push(@format.SlabComponentPayload::new("meta", bs_meta, 1))
+    components
+  }
 
   // 打包为单一 segment.slab
-  let (slab_bytes, _index) = @format.encode_slab(components, index_at_end~)
+  let (slab_bytes, _index) = @format.encode_slab(
+    ordered_components,
+    index_at_end~,
+  )
   let size_bytes = slab_bytes.length()
   (
     slab_bytes,
@@ -498,7 +549,7 @@ pub async fn[S : @store.ObjectStore] write_segment_slab(
   docs : Array[@core.Doc],
   start : Int,
   end : Int,
-  index_at_end~ : Bool = true,
+  index_at_end~ : Bool = false,
 ) -> @format.SegmentMeta {
   let seg_id = new_segment_id()
   let (slab_bytes, bs_meta, meta) = build_segment_slab(
@@ -522,7 +573,7 @@ pub async fn[S : @store.ObjectStore] write_segment_pluggable(
   start : Int,
   end : Int,
   format : @format.SegmentFormat,
-  index_at_end~ : Bool = true,
+  index_at_end~ : Bool = false,
 ) -> @format.SegmentMeta {
   match format {
     LegacyMultiFile => write_segment(store, cfg, cent, docs, start, end)

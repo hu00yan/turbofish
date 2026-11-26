@@ -6,6 +6,8 @@ options(
   targets: {
     "entropy_native.mbt": [ "native", "llvm" ],
     "entropy_stub.mbt": [ "js", "wasm", "wasm-gc" ],
+    "vecmath_native.mbt": [ "native", "llvm" ],
+    "vecmath_stub.mbt": [ "js", "wasm", "wasm-gc" ],
   },
-  "native-stub": [ "entropy.c" ],
+  "native-stub": [ "entropy.c", "vec_simd.c" ],
 )

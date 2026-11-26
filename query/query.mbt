@@ -119,6 +119,8 @@ pub(all) struct CachedSeg {
   // None 且 slab_tried=true 表示该段没有 segment.slab（沿用碎片文件布局）。
   mut slab_index : @format.SlabIndex?
   mut slab_tried : Bool
+  mut local_cent : @format.Centroids?
+  mut local_cent_tried : Bool
   // 可选：段元数据里的写入序（L0 delta 段新旧判定用；缺省按 manifest 顺序）。
   mut seg_seq : Int
   matchers : Map[String, RowMatcher]
@@ -541,8 +543,8 @@ pub async fn[S : @store.ObjectStore] open(
 // ----------------------------------------------------------------------
 
 ///|
-/// Slab Index 预读长度（Header + Index 一次拉完；固定偏移布局足够）。
-const SLAB_INDEX_PREFETCH : Int = 4096
+/// Slab Index 预读长度（Header + Index + 小 meta 一次 16KB Range GET 拉完）。
+const SLAB_INDEX_PREFETCH : Int = 16384
 
 ///|
 /// Index 位于文件尾部时的补充预读长度（Index + Trailer；分区多的段也能一次拉完）。
@@ -1093,7 +1095,7 @@ async fn[S : @store.ObjectStore] ensure_global_cids(
 ///|
 /// manifest.deleted → tombstone 集合（惰性缓存）。有 deleted_roar 时优先读
 /// roaring 对象；否则回退 manifest JSON 数组（旧数据兼容）。
-async fn[S : @store.ObjectStore] tombstones_of(
+pub async fn[S : @store.ObjectStore] tombstones_of(
   n : Namespace[S],
 ) -> Set[UInt64] {
   match n.tombstones {
@@ -1318,6 +1320,8 @@ fn make_cached_seg(info : SegMetaInfo) -> CachedSeg {
     block_stats_tried: false,
     slab_index: None,
     slab_tried: false,
+    local_cent: None,
+    local_cent_tried: false,
     seg_seq: info.seg_seq,
     matchers: Map([]),
     vec_parts: Map([]),

@@ -301,12 +301,21 @@ pub async fn[S : @store.ObjectStore] ingest_l0_slab(
       }
     None => None
   }
-  // 2. centroids（已存在则只读，不新增 PUT）
+  // 2. centroids（本地自适应 IVF 时不训练全局质心；已存在则只读，不新增 PUT）
+  let want_global = cfg.global_vec_parts && cfg.vec_storage == VF16
   let (centroid_version, cent) = match old {
-    Some(m) => (m.centroid_version, load_centroids(store, ns, m.centroid_version))
+    Some(m) =>
+      if !want_global {
+        let empty_cent : @format.Centroids = { dim: cfg.vector_dim, data: [] }
+        (m.centroid_version, empty_cent)
+      } else {
+        (m.centroid_version, load_centroids(store, ns, m.centroid_version))
+      }
     None => {
       let v = new_centroid_version()
-      let c : @format.Centroids = if docs.length() > 0 {
+      let c : @format.Centroids = if !want_global {
+        { dim: cfg.vector_dim, data: [] }
+      } else if docs.length() > 0 {
         train_centroids(docs, cfg.nlist, 8, cfg.distance_metric == "euclidean")
       } else {
         { dim: cfg.vector_dim, data: [] }
@@ -332,7 +341,13 @@ pub async fn[S : @store.ObjectStore] ingest_l0_slab(
   if docs.length() > 0 {
     let seg_id = new_slab_segment_id()
     let (slab_bytes, _meta_bytes, meta) = build_segment_slab(
-      cfg, cent, docs, 0, docs.length(), seg_id~,
+      cfg,
+      cent,
+      docs,
+      0,
+      docs.length(),
+      seg_id~,
+      local_ivf=!want_global,
     )
     slab_write = Some((segment_slab_key(ns, seg_id), slab_bytes))
     segs.push(meta)
@@ -370,7 +385,6 @@ pub async fn[S : @store.ObjectStore] ingest_l0_slab(
   } else {
     0.0
   }
-  let want_global = cfg.global_vec_parts && cfg.vec_storage == VF16
   let mut vec_global_version : String? = None
   let mut global_gen : @format.GlobalGen? = None
   let mut full_base = false
@@ -591,12 +605,23 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
       }
     }
   }
-  let cent = load_centroids(store, ns, m_start.centroid_version)
+  let want_global = cfg.global_vec_parts && cfg.vec_storage == VF16
+  let cent : @format.Centroids = if !want_global {
+    { dim: cfg.vector_dim, data: [] }
+  } else {
+    load_centroids(store, ns, m_start.centroid_version)
+  }
   // 合并段：只上传一次；重试期间复用（乐观 rebase 的关键）
   let merged_seg : @format.SegmentMeta? = if live.length() > 0 {
     let seg_id = new_slab_segment_id()
     let (slab_bytes, _meta_bytes, meta) = build_segment_slab(
-      cfg, cent, live, 0, live.length(), seg_id~,
+      cfg,
+      cent,
+      live,
+      0,
+      live.length(),
+      seg_id~,
+      local_ivf=!want_global,
     )
     store.put(segment_slab_key(ns, seg_id), slab_bytes)
     Some(meta)
@@ -607,7 +632,6 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
     Some(s) => s.id
     None => ""
   }
-  let want_global = cfg.global_vec_parts && cfg.vec_storage == VF16
   let mut last_tomb : (Array[UInt64], String)? = None
   let mut tries = 0
   let mut result : String? = None
@@ -740,7 +764,105 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
     }
     if published {
       result = Some(new_id)
+      let superseded : Array[String] = Array()
+      for seg in m_curr.segments {
+        if in_prefix.contains(seg.id) {
+          superseded.push(segment_slab_key(ns, seg.id))
+        }
+      }
+      superseded.push(manifest_key(ns, m_curr.id))
+      match m_curr.deleted_roar {
+        Some(old_tid) =>
+          if Some(old_tid) != deleted_roar {
+            superseded.push(tombstone_key(ns, old_tid))
+          }
+        None => ()
+      }
+      gc_superseded_grace(
+        store,
+        ns,
+        manifest,
+        superseded,
+        GLOBAL_GC_GRACE_MS,
+      )
+      @store.gc_heads(store, ns, new_id)
     }
   }
   result
+}
+
+///|
+fn gc_pending_key(ns : String) -> String {
+  "\{ns}/_gc/pending.json"
+}
+
+///|
+/// 带 grace period 的对象 GC：将本次被替代的 `segment.slab`、`_manifest/*.json`、
+/// `_tombstones/*.roar` 记入 `{ns}/_gc/pending.json`（锚定替代时刻），仅删除已过
+/// `grace_ms` 且未被当前 live `manifest` 引用的对象；`grace_ms == 0UL` 时立即清理。
+pub async fn[S : @store.ObjectStore] gc_superseded_grace(
+  store : S,
+  ns : String,
+  live : @format.ManifestData,
+  newly_superseded : Array[String],
+  grace_ms : UInt64,
+) -> Unit {
+  let now = @env.now()
+  let live_keys : Set[String] = Set([])
+  live_keys.add(manifest_key(ns, live.id))
+  for s in live.segments {
+    live_keys.add(segment_slab_key(ns, s.id))
+  }
+  match live.deleted_roar {
+    Some(tid) => live_keys.add(tombstone_key(ns, tid))
+    None => ()
+  }
+  let pending : Map[String, UInt64] = Map([])
+  match store.get(gc_pending_key(ns)) {
+    Some(bs) => {
+      let parsed = try {
+        Some(bytes_to_json(bs, "gc_pending"))
+      } catch {
+        _ => None
+      }
+      match parsed {
+        Some(Object(m)) =>
+          for kv in m.iter() {
+            match kv.1 {
+              Number(ts, ..) => pending.set(kv.0, ts.to_uint64())
+              _ => ()
+            }
+          }
+        _ => ()
+      }
+    }
+    None => ()
+  }
+  for k in newly_superseded {
+    if !live_keys.contains(k) && !pending.contains(k) {
+      pending.set(k, now)
+    }
+  }
+  let keep_pending : Map[String, Json] = Map([])
+  let to_delete : Array[String] = Array()
+  for kv in pending.iter() {
+    let key = kv.0
+    let ts = kv.1
+    if live_keys.contains(key) {
+      continue
+    }
+    if grace_ms == 0UL || now >= ts + grace_ms {
+      to_delete.push(key)
+    } else {
+      keep_pending.set(key, Json::number(ts.to_double()))
+    }
+  }
+  for k in to_delete {
+    store.delete(k)
+  }
+  if keep_pending.is_empty() {
+    store.delete(gc_pending_key(ns))
+  } else {
+    store.put(gc_pending_key(ns), json_bytes(Json::object(keep_pending)))
+  }
 }

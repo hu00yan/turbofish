@@ -204,6 +204,7 @@ pub(all) enum AnyStore {
   FS(@fsstore.FsStore)
   S3Async(@s3client.S3Client)
   Sim(@simstore.SimStore)
+  Chaos(@simstore.ChaosStore[@simstore.SimStore])
 }
 
 // ---------- io_uring 完成引擎（FsStore 读路径） ----------
@@ -291,6 +292,7 @@ async fn raw_get(store : AnyStore, key : String) -> Bytes? {
       }
     S3Async(s) => @s3client.S3Client::get(s, key)
     Sim(s) => s.get(key)
+    Chaos(s) => s.get(key)
   }
 }
 
@@ -309,6 +311,7 @@ async fn raw_get_range(
       }
     S3Async(s) => @s3client.S3Client::get_range(s, key, offset, len)
     Sim(s) => s.get_range(key, offset, len)
+    Chaos(s) => s.get_range(key, offset, len)
   }
 }
 
@@ -318,6 +321,7 @@ async fn raw_list(store : AnyStore, prefix : String) -> Array[String] {
     FS(s) => s.list(prefix)
     S3Async(s) => @s3client.S3Client::list(s, prefix)
     Sim(s) => s.list(prefix)
+    Chaos(s) => s.list(prefix)
   }
 }
 
@@ -327,11 +331,12 @@ async fn raw_head_version(store : AnyStore, key : String) -> String? {
     FS(s) => s.head_version(key)
     S3Async(s) => @s3client.S3Client::head_version(s, key)
     Sim(s) => s.head_version(key)
+    Chaos(s) => s.head_version(key)
   }
 }
 
 ///|
-/// 批量读取内部存储（S3 走连接池并发 multi，FS/Sim 走默认顺序 fallback）。
+/// 批量读取内部存储（S3 走连接池并发 multi，FS/Sim/Chaos 走默认批量接口）。
 async fn raw_get_many(store : AnyStore, keys : Array[String]) -> Array[Bytes?] {
   match store {
     FS(s) => @store.ObjectStore::get_many(s, keys)
@@ -346,6 +351,56 @@ async fn raw_get_many(store : AnyStore, keys : Array[String]) -> Array[Bytes?] {
       @async.all(jobs)
     }
     Sim(s) => @store.ObjectStore::get_many(s, keys)
+    Chaos(s) => @store.ObjectStore::get_many(s, keys)
+  }
+}
+
+///|
+/// 批量范围读内部存储：S3 走 S3Client::get_range_many 并发槽位池，
+/// FS 在 uring 启用时走 UringEngine::read_ranges_batch，其余走 ObjectStore::get_range_many。
+async fn raw_get_range_many(
+  store : AnyStore,
+  ranges : Array[(String, Int, Int)],
+) -> Array[Bytes?] {
+  if ranges.is_empty() {
+    return []
+  }
+  match store {
+    FS(s) =>
+      match fs_io_engine.val {
+        Some(eng) => {
+          let n = ranges.length()
+          let out : Array[Bytes?] = Array::make(n, None)
+          let uring_reqs : Array[(String, Int, Int)] = []
+          let uring_idx : Array[Int] = []
+          for i in 0..<n {
+            let (key, offset, len) = ranges[i]
+            let path_res : Result[String, Error] = try {
+              Ok(s.file_path(key))
+            } catch {
+              e => Err(e)
+            }
+            match path_res {
+              Ok(path) => {
+                uring_reqs.push((path, offset, len))
+                uring_idx.push(i)
+              }
+              Err(_) => out[i] = s.get_range(key, offset, len)
+            }
+          }
+          if !uring_reqs.is_empty() {
+            let batch_out = eng.read_ranges_batch(uring_reqs)
+            for j in 0..<uring_idx.length() {
+              out[uring_idx[j]] = batch_out[j]
+            }
+          }
+          out
+        }
+        None => @store.ObjectStore::get_range_many(s, ranges)
+      }
+    S3Async(s) => @s3client.S3Client::get_range_many(s, ranges)
+    Sim(s) => @store.ObjectStore::get_range_many(s, ranges)
+    Chaos(s) => @store.ObjectStore::get_range_many(s, ranges)
   }
 }
 
@@ -417,21 +472,46 @@ async fn slab_embedded_meta(store : AnyStore, key : String) -> Bytes? {
     return None
   }
   let slab_key = @build.segment_slab_key(ns, seg_id)
-  let slab = match raw_get(store, slab_key) {
+  let prefetch = 16384
+  let head_bs = match raw_get_range(store, slab_key, 0, prefetch) {
     Some(bs) => bs
     None => return None
   }
-  let decoded = try {
-    Ok(@format.decode_slab_file(slab))
-  } catch {
-    _ => Err(())
+  let (_ver, index_offset) = (@format.decode_slab_header(head_bs)) catch {
+    _ => return None
   }
-  match decoded {
-    Err(_) => None
-    Ok(pair) => {
-      let (_ver, index) = pair
-      index.get_slice(slab, "meta")
+  let index : @format.SlabIndex = if index_offset ==
+    @format.SLAB_HEADER_LEN.to_int64() {
+    let (_, idx) = (@format.decode_slab_index_from_header_bytes(head_bs)) catch {
+      _ => return None
     }
+    idx
+  } else {
+    let ioff = index_offset.to_int()
+    if ioff + 8 <= head_bs.length() {
+      (@format.decode_slab_index(head_bs, ioff)) catch {
+        _ => return None
+      }
+    } else {
+      let tail_bs = match raw_get_range(store, slab_key, ioff, prefetch) {
+        Some(bs) => bs
+        None => return None
+      }
+      (@format.decode_slab_index(tail_bs, 0)) catch {
+        _ => return None
+      }
+    }
+  }
+  let entry = match index.get("meta") {
+    Some(e) => e
+    None => return None
+  }
+  let off = entry.offset.to_int()
+  let len = entry.length.to_int()
+  if off + len <= head_bs.length() {
+    index.get_slice(head_bs, "meta")
+  } else {
+    raw_get_range(store, slab_key, off, len)
   }
 }
 
@@ -520,8 +600,25 @@ pub impl @store.ObjectStore for AnyStore with put(self, key, bs) {
     FS(s) => s.put(key, bs)
     S3Async(s) => @s3client.S3Client::put(s, key, bs)
     Sim(s) => s.put(key, bs)
+    Chaos(s) => s.put(key, bs)
   }
   meta_put(key, bs)
+}
+
+///|
+pub impl @store.ObjectStore for AnyStore with put_many(self, items) {
+  if items.is_empty() {
+    return
+  }
+  match self {
+    FS(s) => @store.ObjectStore::put_many(s, items)
+    S3Async(s) => @s3client.S3Client::put_many(s, items)
+    Sim(s) => @store.ObjectStore::put_many(s, items)
+    Chaos(s) => @store.ObjectStore::put_many(s, items)
+  }
+  for kv in items {
+    meta_put(kv.0, kv.1)
+  }
 }
 
 ///|
@@ -535,6 +632,7 @@ pub impl @store.ObjectStore for AnyStore with put_if_match(
     FS(s) => s.put_if_match(key, expected, bs)
     S3Async(s) => @s3client.S3Client::put_if_match(s, key, bs, expected)
     Sim(s) => s.put_if_match(key, expected, bs)
+    Chaos(s) => s.put_if_match(key, expected, bs)
   }
   if ok {
     meta_put(key, bs)
@@ -568,6 +666,40 @@ pub impl @store.ObjectStore for AnyStore with get_range(self, key, offset, len) 
 }
 
 ///|
+pub impl @store.ObjectStore for AnyStore with get_range_many(self, ranges) {
+  let n = ranges.length()
+  let out : Array[Bytes?] = Array::make(n, None)
+  if n == 0 {
+    return out
+  }
+  let data_reqs : Array[(String, Int, Int)] = []
+  let data_idx : Array[Int] = []
+  for i in 0..<n {
+    let (key, offset, len) = ranges[i]
+    if @meta.is_metadata_key(key) {
+      out[i] = AnyStore::get_range(self, key, offset, len)
+    } else {
+      data_reqs.push((key, offset, len))
+      data_idx.push(i)
+    }
+  }
+  if !data_reqs.is_empty() {
+    let raw = raw_get_range_many(self, data_reqs)
+    for j in 0..<data_reqs.length() {
+      let idx = data_idx[j]
+      match raw[j] {
+        Some(bs) => out[idx] = Some(bs)
+        None => {
+          let (key, offset, len) = data_reqs[j]
+          out[idx] = resolve_branch_get_range(self, key, offset, len)
+        }
+      }
+    }
+  }
+  out
+}
+
+///|
 pub impl @store.ObjectStore for AnyStore with list(self, prefix) {
   let local_keys = raw_list(self, prefix)
   resolve_branch_list(self, prefix, local_keys)
@@ -579,6 +711,7 @@ pub impl @store.ObjectStore for AnyStore with delete(self, key) {
     FS(s) => s.delete(key)
     S3Async(s) => @s3client.S3Client::delete(s, key)
     Sim(s) => s.delete(key)
+    Chaos(s) => s.delete(key)
   }
   meta_delete(key)
 }
@@ -591,9 +724,129 @@ pub impl @store.ObjectStore for AnyStore with head_version(self, key) {
   }
 }
 
+fn parse_sim_seed() -> UInt {
+  let seed_str = env_or("SPND_SIM_SEED", "42")
+  let mut seed = 42U
+  let mut s_val = 0UL
+  let mut valid = true
+  for c in seed_str {
+    if c >= '0' && c <= '9' {
+      s_val = s_val * 10UL + (c.to_int() - '0'.to_int()).to_uint64()
+    } else {
+      valid = false
+      break
+    }
+  }
+  if valid && s_val > 0UL {
+    seed = s_val.to_uint()
+  }
+  seed
+}
+
+///|
+fn parse_prob(s : String) -> Double {
+  if s == "" {
+    return 0.0
+  }
+  let mut int_part = 0.0
+  let mut frac_part = 0.0
+  let mut frac_div = 1.0
+  let mut seen_dot = false
+  for ch in s.iter() {
+    if ch == '.' {
+      if seen_dot {
+        return 0.0
+      }
+      seen_dot = true
+    } else if ch >= '0' && ch <= '9' {
+      let d = (ch.to_int() - '0'.to_int()).to_double()
+      if seen_dot {
+        frac_div *= 10.0
+        frac_part += d / frac_div
+      } else {
+        int_part = int_part * 10.0 + d
+      }
+    } else {
+      return 0.0
+    }
+  }
+  let v = int_part + frac_part
+  if v < 0.0 {
+    0.0
+  } else if v > 1.0 {
+    1.0
+  } else {
+    v
+  }
+}
+
+///|
+fn configure_chaos_store(
+  chaos : @simstore.ChaosStore[@simstore.SimStore],
+  spec : String,
+) -> Unit {
+  // 支持 chaos:503=0.05,412=0.05,404=0.01,reset=0.01,trunc=0.01,spike=0.05 或环境变量
+  let body = if spec.has_prefix("chaos:") { spec[6:].to_owned() } else { "" }
+  for part_sv in body.split(",") {
+    let part = part_sv.to_owned().trim()
+    if part == "" {
+      continue
+    }
+    match part.find("=") {
+      Some(eq) => {
+        let k = part[:eq].to_owned().trim().to_lower()
+        let v = part[eq + 1:].to_owned().trim().to_owned()
+        let p = parse_prob(v)
+        if k == "503" || k == "rate_limit" {
+          if p > 0.0 {
+            chaos.inject_503(probability=p)
+          }
+        } else if k == "412" || k == "cas" {
+          if p > 0.0 {
+            chaos.inject_412(probability=p)
+          }
+        } else if k == "404" {
+          if p > 0.0 {
+            chaos.inject_404(probability=p)
+          }
+        } else if k == "reset" {
+          if p > 0.0 {
+            chaos.inject_connection_reset(probability=p)
+          }
+        } else if k == "trunc" || k == "truncated" {
+          if p > 0.0 {
+            chaos.inject_truncated_range(64, probability=p)
+          }
+        } else if k == "spike" || k == "latency" {
+          if p > 0.0 {
+            chaos.inject_latency_spike(50000.0, probability=p)
+          }
+        }
+      }
+      None => ()
+    }
+  }
+  let env_503 = parse_prob(env_or("SPND_CHAOS_503", "0"))
+  if env_503 > 0.0 {
+    chaos.inject_503(probability=env_503)
+  }
+  let env_412 = parse_prob(env_or("SPND_CHAOS_412", "0"))
+  if env_412 > 0.0 {
+    chaos.inject_412(probability=env_412)
+  }
+  let env_404 = parse_prob(env_or("SPND_CHAOS_404", "0"))
+  if env_404 > 0.0 {
+    chaos.inject_404(probability=env_404)
+  }
+  let env_reset = parse_prob(env_or("SPND_CHAOS_RESET", "0"))
+  if env_reset > 0.0 {
+    chaos.inject_connection_reset(probability=env_reset)
+  }
+}
+
 ///|
 /// 构造存储后端。
-/// `SPND_STORE=fs:PATH`（默认）| `s3`（AWS_*/S3_* 环境变量）| `sim`。
+/// `SPND_STORE=fs:PATH`（默认）| `s3`（AWS_*/S3_* 环境变量）| `sim` | `chaos[:rules]`（或 `SPND_CHAOS=1`）。
 pub fn make_store() -> AnyStore raise @core.SpndError {
   let spec = env_or("SPND_STORE", "fs:/tmp/spnd-data")
   if spec.has_prefix("fs:") {
@@ -629,26 +882,25 @@ pub fn make_store() -> AnyStore raise @core.SpndError {
       ),
     )
   }
-  if spec == "sim" || spec.has_prefix("sim:") {
-    let seed_str = env_or("SPND_SIM_SEED", "42")
-    let mut seed = 42U
-    let mut s_val = 0UL
-    let mut valid = true
-    for c in seed_str {
-      if c >= '0' && c <= '9' {
-        s_val = s_val * 10UL + (c.to_int() - '0'.to_int()).to_uint64()
-      } else {
-        valid = false
-        break
-      }
-    }
-    if valid && s_val > 0UL {
-      seed = s_val.to_uint()
-    }
-    let sim_cfg = @simstore.SimConfig::aws_default(seed)
-    return Sim(@simstore.SimStore::new(sim_cfg))
+  if spec == "chaos" || spec.has_prefix("chaos:") {
+    let seed = parse_sim_seed()
+    let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(seed))
+    let chaos = @simstore.ChaosStore::new(sim, seed.to_uint64())
+    configure_chaos_store(chaos, spec)
+    return Chaos(chaos)
   }
-  raise @core.Corrupt("SPND_STORE must be fs:PATH, s3, or sim, got \{spec}")
+  if spec == "sim" || spec.has_prefix("sim:") {
+    let seed = parse_sim_seed()
+    let sim_cfg = @simstore.SimConfig::aws_default(seed)
+    let sim = @simstore.SimStore::new(sim_cfg)
+    if env_or("SPND_CHAOS", "0") == "1" {
+      let chaos = @simstore.ChaosStore::new(sim, seed.to_uint64())
+      configure_chaos_store(chaos, "")
+      return Chaos(chaos)
+    }
+    return Sim(sim)
+  }
+  raise @core.Corrupt("SPND_STORE must be fs:PATH, s3, sim, or chaos, got \{spec}")
 }
 
 
@@ -1333,13 +1585,11 @@ async fn load_segment_cache(
 ///|
 /// build 段是 append-only；被 delete/覆盖的旧行仍在列里，属性补全/补丁必须
 /// 先看 manifest tombstone，否则已删除文档会被 lookup 复活。
-fn[T] doc_is_deleted(n : @query.Namespace[T], doc_id : UInt64) -> Bool {
-  for d in n.manifest.deleted {
-    if d == doc_id {
-      return true
-    }
-  }
-  false
+async fn[T : @store.ObjectStore] doc_is_deleted(
+  n : @query.Namespace[T],
+  doc_id : UInt64,
+) -> Bool {
+  @query.tombstones_of(n).contains(doc_id)
 }
 
 ///|
@@ -2520,7 +2770,6 @@ async fn direct_ingest(
   }
   let cfg = cfg_for(store, ns, dim > 0, None, dim)
   let head = @build.ingest_l0_slab(store, cfg, docs, deletes)
-  store.put(@store.head_pointer_key(ns), @utf8.encode(head))
   commit_ns_state(store, ns, head, docs, deletes, dim)
   meta_mark_dirty(ns)
   head
@@ -2569,7 +2818,6 @@ async fn flush_batch(
   }
   let cfg = cfg_for(store, ns, dim > 0, None, dim)
   let head = @build.ingest_l0_slab(store, cfg, docs, deletes)
-  store.put(@store.head_pointer_key(ns), @utf8.encode(head))
   commit_ns_state(store, ns, head, docs, deletes, dim)
   meta_mark_dirty(ns)
   head
@@ -2693,7 +2941,48 @@ fn needs_forwarding(ns : String, action : String) -> Bool {
 }
 
 ///|
-/// 把写请求转发到 owner worker 的内部端口，透传状态码与响应体。
+let owner_client_pool : Map[Int, Array[@http.Client]] = Map([])
+
+///|
+let owner_client_pool_lock : @async.Mutex = @async.Mutex::Mutex()
+
+///|
+async fn acquire_owner_client(port : Int) -> @http.Client {
+  owner_client_pool_lock.acquire()
+  let client_opt = match owner_client_pool.get(port) {
+    Some(arr) => if arr.is_empty() { None } else { arr.pop() }
+    None => None
+  }
+  owner_client_pool_lock.release()
+  match client_opt {
+    Some(c) => c
+    None => @http.Client::Client("http://127.0.0.1:\{port}")
+  }
+}
+
+///|
+async fn release_owner_client(port : Int, client : @http.Client) -> Unit {
+  owner_client_pool_lock.acquire()
+  let arr = match owner_client_pool.get(port) {
+    Some(a) => a
+    None => {
+      let a : Array[@http.Client] = []
+      owner_client_pool.set(port, a)
+      a
+    }
+  }
+  let pooled = arr.length() < 16
+  if pooled {
+    arr.push(client)
+  }
+  owner_client_pool_lock.release()
+  if !pooled {
+    client.close()
+  }
+}
+
+///|
+/// 把写请求转发到 owner worker 的内部端口，透传状态码与响应体（复用持久连接池）。
 async fn forward_to_owner(
   ns : String,
   action : String,
@@ -2711,7 +3000,7 @@ async fn forward_to_owner(
     @http.CaseInsensitiveString("content-type"),
     "application/json",
   )
-  let client = @http.Client::Client("http://127.0.0.1:\{port}")
+  let client = acquire_owner_client(port)
   let res = try {
     client.request(
       @http.Post,
@@ -2727,14 +3016,18 @@ async fn forward_to_owner(
   } catch {
     e => Err(e)
   }
-  client.close()
   match res {
-    Ok(pair) => pair
-    Err(e) =>
+    Ok(pair) => {
+      release_owner_client(port, client)
+      pair
+    }
+    Err(e) => {
+      client.close()
       (
         502,
         "{\"error\":\"forward to writer worker \{owner} failed: \{e}\"}",
       )
+    }
   }
 }
 
@@ -3054,6 +3347,18 @@ async fn handle_health(
       cost_m.set("s3_gets", Json::number(cost.s3_gets.to_double()))
       cost_m.set("puts", Json::number(cost.puts.to_double()))
       cost_m.set("lists", Json::number(cost.lists.to_double()))
+      out.set("sim_cost", Json::object(cost_m))
+    }
+    Chaos(c) => {
+      let s = c.inner()
+      let cost = s.cost()
+      let cost_m : Map[String, Json] = Map([])
+      cost_m.set("bill_total", Json::number(cost.bill_total))
+      cost_m.set("total_latency_us", Json::number(cost.total_latency_us))
+      cost_m.set("s3_gets", Json::number(cost.s3_gets.to_double()))
+      cost_m.set("puts", Json::number(cost.puts.to_double()))
+      cost_m.set("lists", Json::number(cost.lists.to_double()))
+      cost_m.set("faults_injected", Json::number(c.faults_injected().to_double()))
       out.set("sim_cost", Json::object(cost_m))
     }
     _ => ()
@@ -3506,6 +3811,7 @@ fn store_kind(store : AnyStore) -> String {
     FS(_) => "fs"
     S3Async(_) => "s3(async)"
     Sim(_) => "sim"
+    Chaos(_) => "chaos"
   }
 }
 
@@ -3592,7 +3898,9 @@ pub extend AnyStore with @store.ObjectStore::{
   get,
   get_many,
   get_range,
+  get_range_many,
   put,
+  put_many,
   put_if_match,
   list,
   delete,

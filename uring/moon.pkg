@@ -9,13 +9,14 @@ supported_targets = "+native"
 
 #cfg(any(target="native", target="llvm"))
 import {
-  "moonbitlang/async",
+  "moonbitlang/async/cond_var",
   "moonbitlang/async/raw_fd",
 }
 
 #cfg(any(target="native", target="llvm"))
 import {
   "moonbitlang/async",
+  "moonbitlang/async/cond_var",
   "moonbitlang/async/raw_fd",
 } for "wbtest"
 

@@ -389,7 +389,7 @@ pub fn decode_slab_file(bs : Bytes) -> (Int, SlabIndex) raise @core.SpndError {
 /// - index_at_end = false：Index 位于 Header (14B) 之后的固定偏移，连续数据块紧随其后。
 pub fn encode_slab(
   components : Array[SlabComponentPayload],
-  index_at_end~ : Bool = true,
+  index_at_end~ : Bool = false,
 ) -> (Bytes, SlabIndex) {
   if index_at_end {
     let mut cur_offset = SLAB_HEADER_LEN

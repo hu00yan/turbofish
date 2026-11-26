@@ -143,14 +143,37 @@ fn adc_score(dist : Double, euclidean : Bool) -> Double {
 }
 
 ///|
+/// 读取段内本地自适应 IVF 质心（`vec/centroids` 组件，常驻 CachedSeg）。
+async fn[S : @store.ObjectStore] seg_local_centroids(
+  n : Namespace[S],
+  cs : CachedSeg,
+  seg_id : String,
+) -> @format.Centroids? {
+  if cs.local_cent_tried {
+    return cs.local_cent
+  }
+  cs.local_cent_tried = true
+  match seg_read_component(n, seg_id, cs, "vec/centroids") {
+    Some(bs) => {
+      let c = @format.decode_centroids(bs)
+      cs.local_cent = Some(c)
+      Some(c)
+    }
+    None => None
+  }
+}
+
+///|
 /// 单 segment 的向量候选：只读 partitions 里实际存在的 probed part；
-/// 返回 (seg_idx, row, score) 降序 top-k。
+/// 若段内嵌 `vec/centroids`（per-part 本地自适应 IVF），则用段级质心选 probe；
+/// 否则回退到 namespace 级 probes。返回 (seg_idx, row, score) 降序 top-k。
 async fn[S : @store.ObjectStore] vec_segment(
   n : Namespace[S],
   seg_idx : Int,
   qv : Array[Float],
   qv_norm : Array[Float],
   probes : Array[Int],
+  nprobe : Int,
   k : Int,
   filter : Filter?,
   pushdown : MatchedDocSet?,
@@ -174,6 +197,10 @@ async fn[S : @store.ObjectStore] vec_segment(
     return []
   }
   let euclidean = n.meta.distance_metric == "euclidean"
+  let seg_probes = match seg_local_centroids(n, cs, seg.id) {
+    Some(lc) => select_probes(lc, qv, nprobe.max(1), euclidean)
+    None => probes
+  }
   let qadc = if euclidean { qv } else { qv_norm }
   let base = "\{n.ns}/_segments/\{seg.id}"
   let part_set : Set[Int] = Set([])
@@ -189,10 +216,10 @@ async fn[S : @store.ObjectStore] vec_segment(
     }
   }
   // 批量预读本次 probe 缺失的分区（碎片段合并为 1 次 get_many，
-  // SlabV2 段合并为 1 次 get_range_many），随后按 probes 顺序打分。
+  // SlabV2 段合并为 1 次 get_range_many），随后按 seg_probes 顺序打分。
   let missing : Array[(String, CachedSeg, String)] = Array()
   let missing_cids : Array[Int] = Array()
-  for cid in probes {
+  for cid in seg_probes {
     if !part_set.contains(cid) || cs.vec_parts.get(cid) is Some(_) {
       continue
     }
@@ -215,7 +242,7 @@ async fn[S : @store.ObjectStore] vec_segment(
   let cands : Array[(Int, Double)] = Array()
   let pq_cands : Array[(Int, Double)] = Array()
   let mut has_pq = false
-  for cid in probes {
+  for cid in seg_probes {
     if !part_set.contains(cid) {
       continue
     }
@@ -1004,24 +1031,24 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
     None => None
   }
   let cent = ensure_centroids(n)
-  if qv.length() != cent.dim {
+  if cent.dim > 0 && qv.length() != cent.dim {
     raise @core.Corrupt(
       "query vector dim \{qv.length()} != centroids dim \{cent.dim}",
     )
   }
   let qv_norm = normalize_query(qv)
-  let probes = select_probes(
-    cent,
-    qv,
-    nprobe,
-    n.meta.distance_metric == "euclidean",
-  )
-  if probes.is_empty() {
+  let probes = if cent.k() > 0 {
+    select_probes(cent, qv, nprobe, n.meta.distance_metric == "euclidean")
+  } else {
+    []
+  }
+  let has_global = n.manifest.global_gen is Some(_) ||
+    n.manifest.vec_global_version is Some(_) ||
+    n.meta.vec_global_version is Some(_)
+  if has_global && probes.is_empty() {
     return []
   }
-  if n.manifest.global_gen is Some(_) ||
-    n.manifest.vec_global_version is Some(_) ||
-    n.meta.vec_global_version is Some(_) {
+  if has_global {
     // Global IVF Base 段读 packs；未合入 Global IVF 的 L0 SlabV2 增量段
     // 从 `rows/vector.bin` 组件精确扫描，两侧候选按 doc id 归并。
     let base = vec_global_search(
@@ -1040,7 +1067,7 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
   for si in 0..<n.manifest.segments.length() {
     for
       c in vec_segment(
-        n, si, qv, qv_norm, probes, k, filter, pushdown, false,
+        n, si, qv, qv_norm, probes, nprobe, k, filter, pushdown, false,
       ) {
       cands.push(c)
     }
@@ -1108,27 +1135,23 @@ pub async fn[S : @store.ObjectStore] vec_search_rerank_with_pushdown(
     None => None
   }
   let cent = ensure_centroids(n)
-  if qv.length() != cent.dim {
+  if cent.dim > 0 && qv.length() != cent.dim {
     raise @core.Corrupt(
       "query vector dim \{qv.length()} != centroids dim \{cent.dim}",
     )
   }
   let qv_norm = normalize_query(qv)
-  let probes = select_probes(
-    cent,
-    qv,
-    nprobe,
-    n.meta.distance_metric == "euclidean",
-  )
-  if probes.is_empty() {
-    return []
+  let probes = if cent.k() > 0 {
+    select_probes(cent, qv, nprobe, n.meta.distance_metric == "euclidean")
+  } else {
+    []
   }
   let tomb = tombstones_of(n)
   let cands : Array[(Int, Int, Double)] = Array()
   for si in 0..<n.manifest.segments.length() {
     for
       c in vec_segment(
-        n, si, qv, qv_norm, probes, k, filter, pushdown, true,
+        n, si, qv, qv_norm, probes, nprobe, k, filter, pushdown, true,
       ) {
       cands.push(c)
     }

@@ -292,6 +292,7 @@ async test "l0 slab: global vec chain survives ingest and optimistic compact" {
   let mem = @store.MemStore::new()
   let cfg = {
     ..BuildConfig::single_copy("l0g"),
+    global_vec_parts: true,
     segment_rows: 4,
     nlist: 4,
     use_f16: false,
@@ -334,4 +335,56 @@ async test "l0 slab: global vec chain survives ingest and optimistic compact" {
   )
   assert_eq(docs.length(), 8)
   assert_eq(docs[0].id, 1UL)
+}
+
+///|
+async test "l0 slab single_copy: local adaptive IVF, index_at_end=false, trimmed deleted, and GC" {
+  let mem = @store.MemStore::new()
+  let cfg = {
+    ..BuildConfig::single_copy("l0local"),
+    segment_rows: 16,
+    use_f16: false,
+    vector_dim: 8,
+  }
+  let m1_id = ingest_l0_slab(mem, cfg, mkdocs(8, 8, 1UL, 10U), [])
+  let m2_id = ingest_l0_slab(mem, cfg, mkdocs(8, 8, 100UL, 20U), [2UL, 4UL])
+  // 不写 vec/global/*
+  assert_eq(mem.list("l0local/vec/global/").length(), 0)
+  let m2 = load_manifest(mem, "l0local", m2_id)
+  assert_eq(m2.vec_global_version, None)
+  assert_eq(m2.deleted, [2UL, 4UL])
+  assert_eq(m2.deleted_roar is Some(_), true)
+  // Manifest JSON 中 inline deleted 被裁剪为空数组
+  let raw_m2 = mem.get(manifest_key("l0local", m2_id)).unwrap()
+  let m2_json_str = @utf8.decode(raw_m2.exact_view())
+  assert_eq(m2_json_str.contains("\"deleted\":[]"), true)
+  // SlabV2 默认 index_at_end=false (index_offset == 14) 且内嵌 vec/centroids
+  let slab_bs = mem
+    .get(segment_slab_key("l0local", m2.segments[0].id))
+    .unwrap()
+  let (_ver, ioff) = @format.decode_slab_header(slab_bs)
+  assert_eq(ioff, @format.SLAB_HEADER_LEN.to_int64())
+  let (_, idx) = @format.decode_slab_index_from_header_bytes(slab_bs)
+  assert_eq(idx.has("vec/centroids"), true)
+  assert_eq(idx.has("meta"), true)
+  // compact_optimistic 合并段并触发 grace GC；grace=0UL 立即清理旧对象
+  let m3_id = compact_optimistic(mem, cfg).unwrap()
+  let m3 = load_manifest(mem, "l0local", m3_id)
+  assert_eq(m3.segments.length(), 1)
+  assert_eq(m3.segments[0].row_count, 14)
+  gc_superseded_grace(
+    mem,
+    "l0local",
+    m3,
+    [
+      segment_slab_key("l0local", m2.segments[0].id),
+      segment_slab_key("l0local", m2.segments[1].id),
+      manifest_key("l0local", m1_id),
+      manifest_key("l0local", m2_id),
+    ],
+    0UL,
+  )
+  assert_eq(mem.get(segment_slab_key("l0local", m2.segments[0].id)), None)
+  assert_eq(mem.get(manifest_key("l0local", m2_id)), None)
+  assert_eq(mem.get(segment_slab_key("l0local", m3.segments[0].id)) is Some(_), true)
 }

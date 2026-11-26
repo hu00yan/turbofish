@@ -8,12 +8,12 @@
 // eventfd，POSIX 路径用 pipe）。MoonBit 侧用 `@raw_fd.RawFd` 把它挂到 async
 // 事件循环上，因此等待是真正的挂起（不是 sleep 轮询）。
 //
-// ===== 单等待者不变式 =====
-// 完成 fd 是一条共享通道，多个协程同时 read 会互相偷字节导致漏唤醒。
-// 因此引擎内所有“提交 + 等完成”的临界区都由 `gate : @async.Mutex` 串行化：
-// 同一时刻只有一个协程在读完成 fd。批量接口在一次临界区里把所有请求灌进
-// ring（并发度由 ring 深度提供，最多 depth/2 个请求同时在飞），然后一次性
-// 收割所有 CQE——这就是“并发提交、一次收割”。
+// ===== 流水线并发与单等待者不变式 =====
+// 多个协程可同时向 ring 提交读/写请求（无需全局 gate 串行化），提交与收割
+// 都是同步 C FFI 调用，不在中途挂起。
+// 完成通知 fd（Linux eventfd / POSIX pipe）同一时刻最多由一个协程读取
+// （`waiting_fd` 标记），其余协程在 `done_cond : @cond_var.Cond` 上挂起等待。
+// 收割采用 `tf_uring_reap_batch` 一次 FFI 取出所有已完成槽位并立即释放 C 槽。
 //
 // ===== 内存安全 =====
 // 数据缓冲全部在 C 侧 malloc，完成时由 `tf_uring_copy_result` 拷回 MoonBit
@@ -63,13 +63,26 @@ extern "C" fn tf_uring_submit_write_raw(
 ) -> Int = "tf_uring_submit_write"
 
 ///|
-extern "C" fn tf_uring_harvest_raw(handle : TfUringHandle) -> Int = "tf_uring_harvest"
+#borrow(paths_buf, path_lens, offsets, lens, out_slots)
+extern "C" fn tf_uring_submit_read_batch_raw(
+  handle : TfUringHandle,
+  paths_buf : Bytes,
+  path_lens : FixedArray[Int],
+  offsets : FixedArray[Int64],
+  lens : FixedArray[Int],
+  out_slots : FixedArray[Int],
+  count : Int,
+) -> Int = "tf_uring_submit_read_batch"
 
 ///|
-extern "C" fn tf_uring_result_len_raw(handle : TfUringHandle, slot : Int) -> Int = "tf_uring_result_len"
-
-///|
-extern "C" fn tf_uring_result_errno_raw(handle : TfUringHandle, slot : Int) -> Int = "tf_uring_result_errno"
+#borrow(out_slots, out_lens, out_errs)
+extern "C" fn tf_uring_reap_batch_raw(
+  handle : TfUringHandle,
+  out_slots : FixedArray[Int],
+  out_lens : FixedArray[Int],
+  out_errs : FixedArray[Int],
+  max_count : Int,
+) -> Int = "tf_uring_reap_batch"
 
 ///|
 #borrow(dst)
@@ -103,6 +116,15 @@ extern "C" fn tf_uring_close_raw(handle : TfUringHandle) -> Unit = "tf_uring_clo
 extern "C" fn tf_uring_next_tmp_id_raw() -> Int = "tf_uring_next_tmp_id"
 
 ///|
+struct ReqWaiter {
+  want_data : Bool
+  mut done : Bool
+  mut len : Int
+  mut err : Int
+  mut data : Bytes?
+}
+
+///|
 /// 一次文件 IO 完成引擎。
 ///
 /// 构造后即可并发提交读/写请求；`close()` 之外的接口在 close 之后调用是
@@ -112,7 +134,14 @@ pub struct UringEngine {
   mut notify : @raw_fd.RawFd?
   backend : String
   depth : Int
-  gate : @async.Mutex
+  done_cond : @cond_var.Cond
+  mut waiting_fd : Bool
+  mut in_flight : Int
+  active_reqs : Array[ReqWaiter?]
+  reap_slots : FixedArray[Int]
+  reap_lens : FixedArray[Int]
+  reap_errs : FixedArray[Int]
+  notify_buf : FixedArray[Byte]
   mut closed : Bool
 }
 
@@ -161,7 +190,14 @@ pub async fn UringEngine::new(queue_depth? : Int = 64) -> UringEngine {
     notify: Some(notify),
     backend,
     depth,
-    gate: @async.Mutex::Mutex(),
+    done_cond: @cond_var.Cond::Cond(),
+    waiting_fd: false,
+    in_flight: 0,
+    active_reqs: Array::make(depth, None),
+    reap_slots: FixedArray::make(depth, 0),
+    reap_lens: FixedArray::make(depth, 0),
+    reap_errs: FixedArray::make(depth, 0),
+    notify_buf: FixedArray::make(64, b'\x00'),
     closed: false,
   }
 }
@@ -188,6 +224,7 @@ pub fn UringEngine::close(self : UringEngine) -> Unit {
     return
   }
   self.closed = true
+  self.done_cond.broadcast()
   tf_uring_close_raw(self.handle)
   match self.notify {
     Some(fd) => fd.close()
@@ -216,33 +253,101 @@ fn UringEngine::chunk_size(self : UringEngine) -> Int {
 }
 
 ///|
-/// 等待完成通知（挂起当前协程直到有 CQE 落地）。调用方必须持有 `gate`。
-async fn UringEngine::wait_signal(self : UringEngine) -> Unit {
+/// 批量收割所有已完成槽位，立即将数据拷入对应的 `ReqWaiter` 并释放 C 侧槽位。
+fn UringEngine::reap_all_ready(self : UringEngine) -> Int {
+  let mut total = 0
+  while true {
+    let n = tf_uring_reap_batch_raw(
+      self.handle,
+      self.reap_slots,
+      self.reap_lens,
+      self.reap_errs,
+      self.depth,
+    )
+    if n <= 0 {
+      break
+    }
+    for i in 0..<n {
+      let slot = self.reap_slots[i]
+      let rl = self.reap_lens[i]
+      let err = self.reap_errs[i]
+      match self.active_reqs[slot] {
+        Some(w) => {
+          self.active_reqs[slot] = None
+          if w.want_data && rl >= 0 {
+            let arr : FixedArray[Byte] = FixedArray::make(rl, b'\x00')
+            let copied = tf_uring_copy_result_raw(self.handle, slot, arr, rl)
+            w.len = copied
+            w.data = Some(Bytes::from_array(arr.exact_view()))
+          } else {
+            tf_uring_discard_raw(self.handle, slot)
+            w.len = rl
+            w.data = None
+          }
+          w.err = err
+          w.done = true
+        }
+        None => tf_uring_discard_raw(self.handle, slot)
+      }
+      self.in_flight -= 1
+    }
+    total += n
+  }
+  if total > 0 {
+    self.done_cond.broadcast()
+  }
+  total
+}
+
+///|
+/// 等待完成通知：同一时刻仅由一个协程读 `notify` fd，其余协程在 `done_cond` 上等待。
+async fn UringEngine::wait_for_progress(self : UringEngine) -> Unit {
+  if self.closed {
+    abort("UringEngine: wait on closed engine")
+  }
+  if self.waiting_fd {
+    self.done_cond.wait()
+    return
+  }
   match self.notify {
     Some(fd) => {
-      let buf : FixedArray[Byte] = FixedArray::make(64, b'\x00')
-      let _ = fd.read(buf)
+      self.waiting_fd = true
+      errdefer {
+        self.waiting_fd = false
+        self.done_cond.broadcast()
+      }
+      let _ = fd.read(self.notify_buf)
+      self.waiting_fd = false
+      self.done_cond.broadcast()
     }
     None => abort("UringEngine: wait on closed engine")
   }
 }
 
 ///|
-/// 收割直到 `slots` 全部完成。
-///
-/// `slots[i]` 是 C 侧槽位，`targets[i]` 是它在结果数组里的下标；
-/// 返回每个 slot 的实际字节数（-1 表示该请求失败）。
-/// `want_data=true` 时读请求的数据被拷进 `outs[target]`；写请求只保留长度。
-async fn UringEngine::collect_slots(
+/// 等待 ring 至少有 `need` 个空闲槽位。
+async fn UringEngine::wait_slot_capacity(
   self : UringEngine,
-  slots : Array[Int],
+  need : Int,
+) -> Unit {
+  while self.in_flight + need > self.depth {
+    let _ = self.reap_all_ready()
+    if self.in_flight + need <= self.depth {
+      break
+    }
+    self.wait_for_progress()
+  }
+}
+
+///|
+/// 收割直到 `waiters` 全部完成。
+async fn UringEngine::collect_waiters(
+  self : UringEngine,
+  waiters : Array[ReqWaiter],
   targets : Array[Int],
   outs : Array[Bytes?],
-  want_data : Bool,
-) -> Array[Int] {
-  let n = slots.length()
-  // 结果数组长度取 outs 长度与 target 最大下标+1 的较大者：
-  // 批量接口的 target 是原始 reqs 里的下标，可能超出本次分片的长度。
+) -> (Array[Int], Array[Int]) {
+  let n = waiters.length()
   let mut res_len = outs.length()
   for t in targets {
     if t + 1 > res_len {
@@ -250,44 +355,32 @@ async fn UringEngine::collect_slots(
     }
   }
   let lens : Array[Int] = Array::make(res_len, -1)
-  let mut pending = n
-  while pending > 0 {
-    // 先把已完成的 CQE 全部取空（可信来源是完成队列，不是通知字节）
-    while true {
-      let slot = tf_uring_harvest_raw(self.handle)
-      if slot < 0 {
+  let errs : Array[Int] = Array::make(res_len, 0)
+  while true {
+    let _ = self.reap_all_ready()
+    let mut all_done = true
+    for w in waiters {
+      if !w.done {
+        all_done = false
         break
       }
-      let mut k = -1
-      for i in 0..<n {
-        if slots[i] == slot {
-          k = i
-          break
-        }
-      }
-      if k < 0 {
-        // 不属于本次提交（不应发生）：立刻释放，避免 C buffer 泄漏
-        tf_uring_discard_raw(self.handle, slot)
-        continue
-      }
-      let idx = targets[k]
-      let rl = tf_uring_result_len_raw(self.handle, slot)
-      if want_data && rl >= 0 {
-        let arr : FixedArray[Byte] = FixedArray::make(rl, b'\x00')
-        let copied = tf_uring_copy_result_raw(self.handle, slot, arr, rl)
-        lens[idx] = copied
-        outs[idx] = Some(Bytes::from_array(arr.exact_view()))
-      } else {
-        lens[idx] = rl
-        tf_uring_discard_raw(self.handle, slot)
-      }
-      pending -= 1
     }
-    if pending > 0 {
-      self.wait_signal()
+    if all_done {
+      break
     }
+    self.wait_for_progress()
   }
-  lens
+  for i in 0..<n {
+    let w = waiters[i]
+    let idx = targets[i]
+    lens[idx] = w.len
+    errs[idx] = w.err
+    if idx < outs.length() {
+      outs[idx] = w.data
+    }
+    w.data = None
+  }
+  (lens, errs)
 }
 
 ///|
@@ -349,17 +442,24 @@ pub async fn UringEngine::read_range(
     return None
   }
   let pb = utf8_bytes(path)
-  self.gate.acquire()
+  self.wait_slot_capacity(1)
   let slot = self.submit_read(pb, offset, len)
   if slot < 0 {
-    self.gate.release()
     return None
   }
-  let slots : Array[Int] = [slot]
+  let w : ReqWaiter = {
+    want_data: true,
+    done: false,
+    len: -1,
+    err: 0,
+    data: None,
+  }
+  self.active_reqs[slot] = Some(w)
+  self.in_flight += 1
+  let waiters : Array[ReqWaiter] = [w]
   let targets : Array[Int] = [0]
   let outs : Array[Bytes?] = Array::make(1, None)
-  let lens = self.collect_slots(slots, targets, outs, true)
-  self.gate.release()
+  let (lens, _) = self.collect_waiters(waiters, targets, outs)
   if lens[0] < 0 {
     return None
   }
@@ -367,8 +467,9 @@ pub async fn UringEngine::read_range(
 }
 
 ///|
-/// 批量范围读：`reqs` 里每个 `(path, offset, len)` 都会在同一轮里提交到 ring，
-/// 全部在飞之后一次性收割所有 CQE（真正的 IO 并发，而不是串行等待）。
+/// 批量范围读：`reqs` 里每个 `(path, offset, len)` 都会在一次 FFI 调用里打包提交到
+/// ring，全部在飞之后通过 `tf_uring_reap_batch` 一次性收割所有 CQE，且支持多协程
+/// 流水线并发提交。
 /// 返回与 `reqs` 同长同序；单个请求失败（如文件不存在）只影响它自己的位置。
 pub async fn UringEngine::read_ranges_batch(
   self : UringEngine,
@@ -388,26 +489,51 @@ pub async fn UringEngine::read_ranges_batch(
     } else {
       base + chunk
     }
-    let paths : Array[Bytes] = []
-    for i in base..<stop {
-      let (path, _, _) = reqs[i]
-      paths.push(utf8_bytes(path))
+    let m = stop - base
+    let paths_buf = Buffer()
+    let path_lens : FixedArray[Int] = FixedArray::make(m, 0)
+    let offsets : FixedArray[Int64] = FixedArray::make(m, 0L)
+    let lens : FixedArray[Int] = FixedArray::make(m, 0)
+    let out_slots : FixedArray[Int] = FixedArray::make(m, -1)
+    for k in 0..<m {
+      let (path, offset, len) = reqs[base + k]
+      let pb = utf8_bytes(path)
+      paths_buf.write_bytes(pb)
+      path_lens[k] = pb.length()
+      offsets[k] = offset.to_int64()
+      lens[k] = len
     }
-    let slots : Array[Int] = []
+    self.wait_slot_capacity(m)
+    let _ = tf_uring_submit_read_batch_raw(
+      self.handle,
+      paths_buf.to_bytes(),
+      path_lens,
+      offsets,
+      lens,
+      out_slots,
+      m,
+    )
+    let waiters : Array[ReqWaiter] = []
     let targets : Array[Int] = []
-    self.gate.acquire()
-    for i in base..<stop {
-      let (_, offset, len) = reqs[i]
-      let slot = self.submit_read(paths[i - base], offset, len)
+    for k in 0..<m {
+      let slot = out_slots[k]
       if slot >= 0 {
-        slots.push(slot)
-        targets.push(i)
+        let w : ReqWaiter = {
+          want_data: true,
+          done: false,
+          len: -1,
+          err: 0,
+          data: None,
+        }
+        self.active_reqs[slot] = Some(w)
+        self.in_flight += 1
+        waiters.push(w)
+        targets.push(base + k)
       }
     }
-    if slots.length() > 0 {
-      let _ = self.collect_slots(slots, targets, outs, true)
+    if waiters.length() > 0 {
+      let _ = self.collect_waiters(waiters, targets, outs)
     }
-    self.gate.release()
     base = stop
   }
   outs
@@ -428,19 +554,26 @@ pub async fn UringEngine::write_file_atomic(
   self.ensure_open()
   let tmp = "\{path}.tftmp.\{tf_uring_next_tmp_id_raw()}"
   let tb = utf8_bytes(tmp)
-  self.gate.acquire()
+  self.wait_slot_capacity(1)
   let slot = self.submit_write(tb, 0, data, sync)
   if slot < 0 {
-    self.gate.release()
     abort("UringEngine::write_file_atomic: submit failed for \{tmp} (errno \{-slot})")
   }
-  let slots : Array[Int] = [slot]
+  let w : ReqWaiter = {
+    want_data: false,
+    done: false,
+    len: -1,
+    err: 0,
+    data: None,
+  }
+  self.active_reqs[slot] = Some(w)
+  self.in_flight += 1
+  let waiters : Array[ReqWaiter] = [w]
   let targets : Array[Int] = [0]
   let outs : Array[Bytes?] = Array::make(0, None)
-  let lens = self.collect_slots(slots, targets, outs, false)
-  self.gate.release()
+  let (lens, errs) = self.collect_waiters(waiters, targets, outs)
   if lens[0] < 0 {
-    let err = tf_uring_result_errno_raw(self.handle, slot)
+    let err = errs[0]
     let _ = tf_uring_unlink_raw(tb, tb.length())
     if err != 0 {
       abort(

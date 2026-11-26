@@ -176,3 +176,41 @@ async test "uring: close is idempotent and engine stays consistent" {
   cleaner.close()
 }
 
+///|
+async test "uring: large (>64KB) overflow buffer and 32-way pipelined read_range" {
+  let engine = UringEngine::new(queue_depth=8)
+  defer engine.close()
+  let path = tf_test_path("large_pipe")
+  // 100KB > 64KB arena slot size，触发 overflow_buf 路径与复用
+  let big = tf_test_payload(100 * 1024)
+  engine.write_file_atomic(path, big, sync=true)
+  match engine.read_file(path) {
+    Some(got) => assert_eq(got, big)
+    None => fail("large read_file returned None")
+  }
+  // 32 个并发协程同时调用 read_range，queue_depth=8 强制触发槽位背压与流水线复用
+  let errors : Array[String] = []
+  @async.with_task_group(fn(group) {
+    for i in 0..<32 {
+      group.spawn_bg(async fn() {
+        let off = (i * 1973) % (90 * 1024)
+        let len = if i % 5 == 0 { 70 * 1024 } else { 4096 }
+        let want_len = if off + len > big.length() {
+          big.length() - off
+        } else {
+          len
+        }
+        match engine.read_range(path, off, len) {
+          Some(got) =>
+            if got != big[off:off + want_len].to_owned() {
+              errors.push("mismatch at \{i}")
+            }
+          None => errors.push("None at \{i}")
+        }
+      })
+    }
+  })
+  assert_eq(errors.length(), 0)
+  engine.remove_file(path)
+}
+

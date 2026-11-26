@@ -78,7 +78,21 @@ async fn[S : @store.ObjectStore] load_manifest(
 ) -> @format.ManifestData {
   let key = manifest_key(ns, manifest_id)
   match store.get(key) {
-    Some(bs) => @format.manifest_from_json(bytes_to_json(bs, "manifest"))
+    Some(bs) => {
+      let man = @format.manifest_from_json(bytes_to_json(bs, "manifest"))
+      if man.deleted.is_empty() {
+        match man.deleted_roar {
+          Some(roar_id) =>
+            match store.get(tombstone_key(ns, roar_id)) {
+              Some(rb) => { ..man, deleted: @format.decode_roaring(rb) }
+              None => man
+            }
+          None => man
+        }
+      } else {
+        man
+      }
+    }
     None => raise @core.NotFound(key)
   }
 }

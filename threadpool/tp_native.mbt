@@ -27,6 +27,9 @@ extern "C" fn tf_tp_submit_nop_raw(
 extern "C" fn tf_tp_completion_fd_raw(pool : TfTpHandle) -> Int = "tf_tp_completion_fd"
 
 ///|
+extern "C" fn tf_tp_dup_completion_fd_raw(pool : TfTpHandle) -> Int = "tf_tp_dup_completion_fd"
+
+///|
 extern "C" fn tf_tp_drain_raw(pool : TfTpHandle) -> Int = "tf_tp_drain"
 
 ///|
@@ -115,4 +118,53 @@ pub fn tf_tp_shutdown(pool : TfThreadPool) -> Unit {
 pub fn tf_tp_destroy(pool : TfThreadPool) -> Unit {
   let TfThreadPool::Pool(handle) = pool
   tf_tp_destroy_raw(handle)
+}
+
+///|
+/// 异步完成等待器：通过 `@raw_fd.RawFd` 将 C 线程池的 pipe/eventfd 挂到
+/// MoonBit 事件循环上，挂起等待而不阻塞/轮询事件循环，也不触碰 MoonBit GC 对象。
+pub struct TfTpWaiter {
+  pool : TfThreadPool
+  fd : @raw_fd.RawFd
+  buf : FixedArray[Byte]
+  mut closed : Bool
+}
+
+///|
+/// 为线程池创建异步完成等待器（持有独立 dup 的通知 fd，close 时不影响 pool）。
+pub async fn tf_tp_waiter(pool : TfThreadPool) -> TfTpWaiter {
+  let TfThreadPool::Pool(handle) = pool
+  let raw = tf_tp_dup_completion_fd_raw(handle)
+  if raw < 0 {
+    abort("tf_tp_waiter: pool has no valid completion fd")
+  }
+  let fd = @raw_fd.RawFd::RawFd(raw)
+  { pool, fd, buf: FixedArray::make(64, b'\x00'), closed: false }
+}
+
+///|
+/// 异步等待至少 1 个 job 完成（若已有完成或已无 pending 则直接返回），返回本次 drain 计数。
+pub async fn TfTpWaiter::await_drain(self : TfTpWaiter) -> Int {
+  if self.closed {
+    return 0
+  }
+  let already = tf_tp_drain(self.pool)
+  if already > 0 {
+    return already
+  }
+  if tf_tp_pending(self.pool) == 0 {
+    return tf_tp_drain(self.pool)
+  }
+  let _ = self.fd.read(self.buf)
+  tf_tp_drain(self.pool)
+}
+
+///|
+/// 关闭等待器持有的 dup fd（幂等）。
+pub fn TfTpWaiter::close(self : TfTpWaiter) -> Unit {
+  if self.closed {
+    return
+  }
+  self.closed = true
+  self.fd.close()
 }

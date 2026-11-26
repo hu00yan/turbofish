@@ -2,6 +2,16 @@
 // 硬边界：worker 线程只执行 C job（void(*)(void*)），绝不回调 MoonBit 闭包或
 // 持有 MoonBit 对象（native 运行时堆对象不可跨线程）。
 // 非 native 后端提供同签名桩；测试依赖真实线程/pipe，仅在 native/llvm 编译。
+#cfg(any(target="native", target="llvm"))
+import {
+  "moonbitlang/async/raw_fd",
+}
+
+#cfg(any(target="native", target="llvm"))
+import {
+  "moonbitlang/async",
+} for "test"
+
 options(
   targets: {
     "tp_native.mbt": [ "native", "llvm" ],

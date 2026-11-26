@@ -108,6 +108,90 @@ pub fn cosine_dist_f32(
 }
 
 ///|
+/// 批量计算 `query` 与 `vecs` 中 `n` 个 `dim` 维 float32 向量的点积，
+/// 结果写入 `out[0..<n]`。`query_off` / `vecs_off` 为字节偏移。
+pub fn dot_f32_batch(
+  query : Bytes,
+  query_off : Int,
+  vecs : Bytes,
+  vecs_off : Int,
+  dim : Int,
+  n : Int,
+  out : FixedArray[Double],
+) -> Unit {
+  if n <= 0 {
+    return
+  }
+  if query_off < 0 || vecs_off < 0 || dim < 0 || out.length() < n {
+    abort("dot_f32_batch: invalid arguments or output buffer too small")
+  }
+  if dim > 0 &&
+    (
+      query_off + dim * 4 > query.length() ||
+      vecs_off + n * dim * 4 > vecs.length()
+    ) {
+    abort("dot_f32_batch: input buffer out of bounds")
+  }
+  dot_f32_batch_impl(query, query_off, vecs, vecs_off, dim, n, out)
+}
+
+///|
+/// 批量计算 `query` 与 `vecs` 中 `n` 个 `dim` 维 float32 向量的 L2 平方距离，
+/// 结果写入 `out[0..<n]`。`query_off` / `vecs_off` 为字节偏移。
+pub fn l2sq_f32_batch(
+  query : Bytes,
+  query_off : Int,
+  vecs : Bytes,
+  vecs_off : Int,
+  dim : Int,
+  n : Int,
+  out : FixedArray[Double],
+) -> Unit {
+  if n <= 0 {
+    return
+  }
+  if query_off < 0 || vecs_off < 0 || dim < 0 || out.length() < n {
+    abort("l2sq_f32_batch: invalid arguments or output buffer too small")
+  }
+  if dim > 0 &&
+    (
+      query_off + dim * 4 > query.length() ||
+      vecs_off + n * dim * 4 > vecs.length()
+    ) {
+    abort("l2sq_f32_batch: input buffer out of bounds")
+  }
+  l2sq_f32_batch_impl(query, query_off, vecs, vecs_off, dim, n, out)
+}
+
+///|
+/// 批量计算 `query` 与 `vecs` 中 `n` 个 `dim` 维 float32 向量的余弦距离
+/// (`1.0 - dot / (||q|| * ||v||)`)，结果写入 `out[0..<n]`。
+pub fn cosine_dist_f32_batch(
+  query : Bytes,
+  query_off : Int,
+  vecs : Bytes,
+  vecs_off : Int,
+  dim : Int,
+  n : Int,
+  out : FixedArray[Double],
+) -> Unit {
+  if n <= 0 {
+    return
+  }
+  if query_off < 0 || vecs_off < 0 || dim < 0 || out.length() < n {
+    abort("cosine_dist_f32_batch: invalid arguments or output buffer too small")
+  }
+  if dim > 0 &&
+    (
+      query_off + dim * 4 > query.length() ||
+      vecs_off + n * dim * 4 > vecs.length()
+    ) {
+    abort("cosine_dist_f32_batch: input buffer out of bounds")
+  }
+  cosine_f32_batch_impl(query, query_off, vecs, vecs_off, dim, n, out)
+}
+
+///|
 pub struct Rng {
   mut state : UInt
 }
@@ -194,5 +278,89 @@ test "unroll8 dot and l2sq various dims" {
     assert_eq(diff_dot < 1.0e-9, true)
     assert_eq(diff_l2sq < 1.0e-9, true)
   }
+}
+
+///|
+fn pack_f32_le(arr : Array[Float], pad_prefix : Int) -> Bytes {
+  let total = pad_prefix + arr.length() * 4
+  let out : FixedArray[Byte] = FixedArray::make(total, b'\x00')
+  for i in 0..<arr.length() {
+    let bits = arr[i].reinterpret_as_uint()
+    let base = pad_prefix + i * 4
+    out[base] = (bits & 0xFFU).to_byte()
+    out[base + 1] = ((bits >> 8) & 0xFFU).to_byte()
+    out[base + 2] = ((bits >> 16) & 0xFFU).to_byte()
+    out[base + 3] = ((bits >> 24) & 0xFFU).to_byte()
+  }
+  Bytes::from_array(out)
+}
+
+///|
+test "simd batch dot/l2sq/cosine parity within 1e-5" {
+  let dims = [0, 1, 3, 7, 8, 15, 16, 17, 31, 32, 63, 128, 384]
+  let rng = Rng::new(98765U)
+  let n = 13
+  for dim in dims {
+    let q : Array[Float] = []
+    for _ in 0..<dim {
+      q.push(Float::from_double(rng.next_range(-5.0, 5.0)))
+    }
+    let vecs : Array[Float] = []
+    for i in 0..<n {
+      for _ in 0..<dim {
+        // 第 0 个候选向量设为全 0，测试零向量余弦距离语义
+        if i == 0 {
+          vecs.push(0.0)
+        } else {
+          vecs.push(Float::from_double(rng.next_range(-5.0, 5.0)))
+        }
+      }
+    }
+    // 非对齐字节偏移（+3 / +5 字节）验证未对齐加载安全性
+    let q_off = 3
+    let v_off = 5
+    let q_bytes = pack_f32_le(q, q_off)
+    let v_bytes = pack_f32_le(vecs, v_off)
+    let out_dot : FixedArray[Double] = FixedArray::make(n, 0.0)
+    let out_l2 : FixedArray[Double] = FixedArray::make(n, 0.0)
+    let out_cos : FixedArray[Double] = FixedArray::make(n, 0.0)
+    dot_f32_batch(q_bytes, q_off, v_bytes, v_off, dim, n, out_dot)
+    l2sq_f32_batch(q_bytes, q_off, v_bytes, v_off, dim, n, out_l2)
+    cosine_dist_f32_batch(q_bytes, q_off, v_bytes, v_off, dim, n, out_cos)
+    for i in 0..<n {
+      let exp_dot = dot_f32(q, 0, vecs, i * dim, dim)
+      let exp_l2 = l2sq_f32(q, 0, vecs, i * dim, dim)
+      let exp_cos = cosine_dist_f32(q, 0, vecs, i * dim, dim)
+      assert_true((out_dot[i] - exp_dot).abs() / (1.0 + exp_dot.abs()) <= 1.0e-5)
+      assert_true((out_l2[i] - exp_l2).abs() / (1.0 + exp_l2.abs()) <= 1.0e-5)
+      assert_true((out_cos[i] - exp_cos).abs() <= 1.0e-5)
+    }
+  }
+}
+
+///|
+test "simd batch scoring throughput smoke (2000 x 128d)" {
+  let dim = 128
+  let n = 2000
+  let rng = Rng::new(2026U)
+  let q : Array[Float] = Array::makei(dim, fn(_) {
+    Float::from_double(rng.next_range(-1.0, 1.0))
+  })
+  let vecs : Array[Float] = Array::makei(n * dim, fn(_) {
+    Float::from_double(rng.next_range(-1.0, 1.0))
+  })
+  let q_bytes = pack_f32_le(q, 0)
+  let v_bytes = pack_f32_le(vecs, 0)
+  let out : FixedArray[Double] = FixedArray::make(n, 0.0)
+  for _ in 0..<50 {
+    dot_f32_batch(q_bytes, 0, v_bytes, 0, dim, n, out)
+  }
+  let mut scalar_sum = 0.0
+  for i in 0..<n {
+    let d = dot_f32(q, 0, vecs, i * dim, dim)
+    assert_true((out[i] - d).abs() <= 1.0e-5)
+    scalar_sum += d
+  }
+  assert_true(scalar_sum != 0.0)
 }
 

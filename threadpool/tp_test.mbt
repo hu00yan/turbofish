@@ -103,3 +103,25 @@ test "threadpool: completion fd readable and drain accounting" {
   assert_eq(@threadpool.tf_tp_drain(pool), 0) // 自上次 drain 后无新完成
   @threadpool.tf_tp_destroy(pool)
 }
+
+///|
+async test "threadpool: async RawFd wakeup without polling" {
+  let pool = @threadpool.tf_tp_create(2, 16)
+  let waiter = @threadpool.tf_tp_waiter(pool)
+  defer waiter.close()
+  defer @threadpool.tf_tp_destroy(pool)
+  let total = 8
+  for _ in 0..<total {
+    assert_eq(@threadpool.tf_tp_submit_nop(pool, 5000), 0)
+  }
+  let mut done = 0
+  let mut rounds = 0
+  while done < total {
+    done += waiter.await_drain()
+    rounds += 1
+    assert_true(rounds < 200)
+  }
+  assert_eq(done, total)
+  assert_eq(@threadpool.tf_tp_pending(pool), 0)
+  assert_eq(@threadpool.tf_tp_drain(pool), 0)
+}

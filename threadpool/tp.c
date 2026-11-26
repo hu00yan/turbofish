@@ -23,6 +23,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifdef __linux__
+#include <sys/eventfd.h>
+#endif
+
 typedef void (*tf_tp_job_fn)(void *);
 
 typedef struct {
@@ -41,7 +45,8 @@ typedef struct {
   int shutdown;   /* 置位后拒绝新 job，worker 排空队列后退出 */
   int nworkers;
   pthread_t *workers;
-  int pipe_fd[2]; /* [0] 读端（poll/drain），[1] 写端（完成信号） */
+  int pipe_fd[2]; /* [0] 读端（eventfd 或 pipe 读端），[1] pipe 写端（eventfd 时为 -1） */
+  int use_eventfd;
   long submitted; /* 以下计数均在 mtx 保护下 */
   long completed;
   long drained;
@@ -95,13 +100,29 @@ static int tf_tp_set_nonblock(int fd) {
   return fcntl(fd, F_SETFL, flags | O_NONBLOCK);
 }
 
-/* 完成 1 个 job：写 1 字节唤醒信号。非阻塞；pipe 满丢字节不影响计数。 */
+static int tf_tp_set_cloexec(int fd) {
+  int flags = fcntl(fd, F_GETFD, 0);
+  if (flags < 0) return -1;
+  return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
+}
+
+/* 完成 1 个 job：写唤醒信号。非阻塞；满/溢出不影响计数。 */
 static void tf_tp_signal_completion(TfThreadPool *p) {
+  if (p->use_eventfd) {
+    uint64_t val = 1;
+    ssize_t w;
+    do {
+      w = write(p->pipe_fd[0], &val, sizeof(val));
+    } while (w < 0 && errno == EINTR);
+    (void)w;
+    return;
+  }
   char b = 1;
   ssize_t w;
   do {
     w = write(p->pipe_fd[1], &b, 1);
   } while (w < 0 && errno == EINTR);
+  (void)w;
 }
 
 /* nop job：delay_us > 0 时在 worker 线程内延迟（nanosleep，非忙等）。 */
@@ -178,9 +199,23 @@ void *tf_tp_create(int32_t threads, int32_t queue_cap) {
   p->cap = queue_cap;
   p->nworkers = threads;
 
-  if (pipe(p->pipe_fd) != 0) goto fail_pre;
-  if (tf_tp_set_nonblock(p->pipe_fd[0]) != 0) goto fail_pipe;
-  if (tf_tp_set_nonblock(p->pipe_fd[1]) != 0) goto fail_pipe;
+#ifdef __linux__
+  {
+    int efd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+    if (efd >= 0) {
+      p->pipe_fd[0] = efd;
+      p->pipe_fd[1] = -1;
+      p->use_eventfd = 1;
+    }
+  }
+#endif
+  if (!p->use_eventfd) {
+    if (pipe(p->pipe_fd) != 0) goto fail_pre;
+    if (tf_tp_set_nonblock(p->pipe_fd[0]) != 0) goto fail_pipe;
+    if (tf_tp_set_nonblock(p->pipe_fd[1]) != 0) goto fail_pipe;
+    (void)tf_tp_set_cloexec(p->pipe_fd[0]);
+    (void)tf_tp_set_cloexec(p->pipe_fd[1]);
+  }
 
   if (pthread_mutex_init(&p->mtx, NULL) != 0) goto fail_pipe;
   if (pthread_cond_init(&p->work_cv, NULL) != 0) goto fail_mutex;
@@ -248,16 +283,35 @@ int32_t tf_tp_completion_fd(void *handle) {
   return p == NULL ? -1 : p->pipe_fd[0];
 }
 
+int32_t tf_tp_dup_completion_fd(void *handle) {
+  TfThreadPool *p = tf_tp_slot_get((int)(intptr_t)handle);
+  if (p == NULL || p->pipe_fd[0] < 0) return -1;
+  int fd = dup(p->pipe_fd[0]);
+  if (fd < 0) return -1;
+  (void)tf_tp_set_cloexec(fd);
+  return fd;
+}
+
 int32_t tf_tp_drain(void *handle) {
   TfThreadPool *p = tf_tp_slot_get((int)(intptr_t)handle);
   if (p == NULL) return 0;
-  /* 清空信号字节（仅唤醒用）；计数以锁内累计值为准 */
-  char buf[256];
-  for (;;) {
-    ssize_t r = read(p->pipe_fd[0], buf, sizeof buf);
-    if (r > 0) continue;
-    if (r < 0 && errno == EINTR) continue;
-    break;
+  /* 清空信号字节/eventfd 计数器（仅唤醒用）；计数以锁内累计值为准 */
+  if (p->use_eventfd) {
+    uint64_t val = 0;
+    for (;;) {
+      ssize_t r = read(p->pipe_fd[0], &val, sizeof(val));
+      if (r > 0) continue;
+      if (r < 0 && errno == EINTR) continue;
+      break;
+    }
+  } else {
+    char buf[256];
+    for (;;) {
+      ssize_t r = read(p->pipe_fd[0], buf, sizeof buf);
+      if (r > 0) continue;
+      if (r < 0 && errno == EINTR) continue;
+      break;
+    }
   }
   pthread_mutex_lock(&p->mtx);
   long n = p->completed - p->drained;

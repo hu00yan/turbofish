@@ -64,3 +64,25 @@ pub fn tf_tp_shutdown(pool : TfThreadPool) -> Unit {
 pub fn tf_tp_destroy(pool : TfThreadPool) -> Unit {
   let _ = pool
 }
+
+///|
+/// 桩异步等待器。
+pub struct TfTpWaiter {
+  pool : TfThreadPool
+}
+
+///|
+pub async fn tf_tp_waiter(pool : TfThreadPool) -> TfTpWaiter {
+  { pool, }
+}
+
+///|
+pub async fn TfTpWaiter::await_drain(self : TfTpWaiter) -> Int {
+  let _ = self.pool
+  0
+}
+
+///|
+pub fn TfTpWaiter::close(self : TfTpWaiter) -> Unit {
+  let _ = self
+}

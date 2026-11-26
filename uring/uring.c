@@ -52,6 +52,7 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
+#include <sys/uio.h>
 #endif
 
 #define TF_URING_BACKEND_IO_URING 0
@@ -70,6 +71,12 @@
 /* 路径缓冲上限：显式长度 + 栈上 NUL 结尾，避免任何跨线程字符串生命周期问题。 */
 #define TF_PATH_MAX 4096
 
+/* 预分配槽位缓冲池：消除常规 Range GET/PUT 的 per-op malloc/free。 */
+#define TF_URING_ARENA_SLOT_LARGE 65536
+#define TF_URING_ARENA_SLOT_SMALL 16384
+#define TF_URING_OVERFLOW_KEEP_MAX (4 * 1024 * 1024)
+#define TF_URING_BATCH_CHUNK 256
+
 typedef struct TfUring TfUring;
 
 typedef struct {
@@ -80,7 +87,12 @@ typedef struct {
   int32_t out_len;     /* 实际传输字节数；-1 表示失败（见 err） */
   int32_t err;         /* 失败时的 errno（0 表示成功） */
   int64_t offset;
-  uint8_t *buf;        /* C 侧 malloc 的 payload buffer（读入/写出） */
+  uint8_t *arena_buf;  /* 预分配 arena 中属于本槽位的固定切片 */
+  int32_t arena_cap;
+  uint8_t *overflow_buf; /* 超出 arena_cap 时的可复用堆缓冲 */
+  int32_t overflow_cap;
+  uint8_t *buf;        /* 当前 op 使用的缓冲指针（arena_buf 或 overflow_buf） */
+  int32_t using_arena; /* 1 = 使用 arena_buf（Linux 下可走 READ_FIXED/WRITE_FIXED） */
   int32_t cap;
   int32_t need_sync;   /* 写请求是否 fsync */
   int32_t pending_ops; /* io_uring: 该请求还剩几个 CQE（写 + fsync 链接 = 2） */
@@ -94,6 +106,10 @@ struct TfUring {
   pthread_mutex_t mtx;
   pthread_cond_t work_cv;
   TfReq *reqs;
+  uint8_t *arena;
+  size_t arena_slot_sz;
+  size_t arena_total_sz;
+  int buffers_registered;
   int *done_q;
   int done_head, done_tail, done_count;
   int *work_q;
@@ -230,12 +246,43 @@ static void tf_uring_wake(TfUring *r) {
   (void)w;
 }
 
-/* 释放槽位（调用方持有 mtx）：free C buffer、close fd、槽位置空。 */static void tf_uring_release_locked(TfUring *r, int slot) {
-  TfReq *q = &r->reqs[slot];
-  if (q->buf != NULL) {
-    free(q->buf);
+/* 为槽位获取足够容纳 len 字节的缓冲：优先零分配复用 arena_buf。 */
+static int tf_uring_acquire_buf_locked(TfReq *q, int32_t len) {
+  if (len <= 0) {
     q->buf = NULL;
+    q->using_arena = 0;
+    q->cap = 0;
+    return 0;
   }
+  if (q->arena_buf != NULL && len <= q->arena_cap) {
+    q->buf = q->arena_buf;
+    q->using_arena = 1;
+    q->cap = q->arena_cap;
+    return 0;
+  }
+  if (q->overflow_cap < len) {
+    uint8_t *nb = (uint8_t *)realloc(q->overflow_buf, (size_t)len);
+    if (nb == NULL) return -ENOMEM;
+    q->overflow_buf = nb;
+    q->overflow_cap = len;
+  }
+  q->buf = q->overflow_buf;
+  q->using_arena = 0;
+  q->cap = q->overflow_cap;
+  return 0;
+}
+
+/* 释放槽位（调用方持有 mtx）：保留 arena_buf 与常规 overflow_buf 供下次复用，
+ * 仅回收超大临时缓冲，close fd，槽位置空。 */
+static void tf_uring_release_locked(TfUring *r, int slot) {
+  TfReq *q = &r->reqs[slot];
+  if (q->overflow_buf != NULL && q->overflow_cap > TF_URING_OVERFLOW_KEEP_MAX) {
+    free(q->overflow_buf);
+    q->overflow_buf = NULL;
+    q->overflow_cap = 0;
+  }
+  q->buf = NULL;
+  q->using_arena = 0;
   if (q->fd >= 0) {
     close(q->fd);
     q->fd = -1;
@@ -535,6 +582,15 @@ static int tf_uring_setup_linux(TfUring *r, int entries) {
   r->notify_fd = efd;
   r->signal_fd = -1;
   r->backend = TF_URING_BACKEND_IO_URING;
+  if (r->arena != NULL && r->arena_total_sz > 0) {
+    struct iovec iov;
+    iov.iov_base = r->arena;
+    iov.iov_len = r->arena_total_sz;
+    if (syscall(__NR_io_uring_register, fd, IORING_REGISTER_BUFFERS, &iov, 1) ==
+        0) {
+      r->buffers_registered = 1;
+    }
+  }
   return 0;
 }
 
@@ -587,8 +643,13 @@ static void tf_uring_reap_cqe_locked(TfUring *r) {
   __atomic_store_n(r->cq_head, head, __ATOMIC_RELEASE);
 }
 
-/* 把 1 个（或链接的 2 个）op 提交进 ring 并 enter。调用方持有 mtx。 */
-static int tf_uring_submit_linux_locked(TfUring *r, int slot) {
+/* 仅把 1 个（或链接的 2 个）op 写入 SQE，不立即 enter（用于批量提交）。调用方持有 mtx。 */
+static int tf_uring_prepare_sqe_locked(
+  TfUring *r,
+  int slot,
+  unsigned *out_sqes,
+  unsigned *out_saved_tail
+) {
   TfReq *q = &r->reqs[slot];
   unsigned saved1 = 0, saved2 = 0;
   struct io_uring_sqe *sqe = tf_uring_next_sqe(r, &saved1);
@@ -597,14 +658,24 @@ static int tf_uring_submit_linux_locked(TfUring *r, int slot) {
   q->out_len = 0;
   q->pending_ops = 1;
   if (q->kind == TF_OP_READ) {
-    sqe->opcode = IORING_OP_READ;
+    if (r->buffers_registered && q->using_arena) {
+      sqe->opcode = IORING_OP_READ_FIXED;
+      sqe->buf_index = 0;
+    } else {
+      sqe->opcode = IORING_OP_READ;
+    }
     sqe->fd = q->fd;
     sqe->addr = (uint64_t)(uintptr_t)q->buf;
     sqe->len = (uint32_t)q->want;
     sqe->off = (uint64_t)q->offset;
     sqe->user_data = (uint64_t)slot;
   } else {
-    sqe->opcode = IORING_OP_WRITE;
+    if (r->buffers_registered && q->using_arena) {
+      sqe->opcode = IORING_OP_WRITE_FIXED;
+      sqe->buf_index = 0;
+    } else {
+      sqe->opcode = IORING_OP_WRITE;
+    }
     sqe->fd = q->fd;
     sqe->addr = (uint64_t)(uintptr_t)q->buf;
     sqe->len = (uint32_t)q->want;
@@ -624,6 +695,16 @@ static int tf_uring_submit_linux_locked(TfUring *r, int slot) {
       want_submit = 2;
     }
   }
+  *out_sqes = want_submit;
+  *out_saved_tail = saved1;
+  return 0;
+}
+
+/* 把 1 个（或链接的 2 个）op 提交进 ring 并 enter。调用方持有 mtx。 */
+static int tf_uring_submit_linux_locked(TfUring *r, int slot) {
+  unsigned want_submit = 0, saved1 = 0;
+  int prc = tf_uring_prepare_sqe_locked(r, slot, &want_submit, &saved1);
+  if (prc != 0) return prc;
   int rc;
   do {
     rc = tf_uring_enter_raw(r, want_submit, 0, 0);
@@ -654,6 +735,8 @@ static int32_t tf_uring_submit_common(
   TfUring *r = tf_uring_get(handle);
   if (r == NULL) return -EBADF;
   if (len < 0 || offset < 0) return -EINVAL;
+  if (len > 0 && kind == TF_OP_WRITE && data == NULL) return -EINVAL;
+
   int fd = tf_uring_open_path(
     path,
     path_len,
@@ -661,28 +744,10 @@ static int32_t tf_uring_submit_common(
   );
   if (fd < 0) return fd; /* 负 errno：调用方直接映射为 None */
 
-  uint8_t *buf = NULL;
-  if (len > 0) {
-    buf = (uint8_t *)malloc((size_t)len);
-    if (buf == NULL) {
-      close(fd);
-      return -ENOMEM;
-    }
-    if (kind == TF_OP_WRITE) {
-      if (data == NULL) {
-        free(buf);
-        close(fd);
-        return -EINVAL;
-      }
-      memcpy(buf, data, (size_t)len);
-    }
-  }
-
   pthread_mutex_lock(&r->mtx);
   int slot = tf_uring_alloc_slot_locked(r);
   if (slot < 0) {
     pthread_mutex_unlock(&r->mtx);
-    free(buf);
     close(fd);
     return -EBUSY;
   }
@@ -696,6 +761,7 @@ static int32_t tf_uring_submit_common(
     z->want = 0;
     z->cap = 0;
     z->buf = NULL;
+    z->using_arena = 0;
     z->offset = offset;
     z->need_sync = sync ? 1 : 0;
     z->pending_ops = 0;
@@ -718,13 +784,21 @@ static int32_t tf_uring_submit_common(
     tf_uring_wake(r);
     return slot;
   }
+
   TfReq *q = &r->reqs[slot];
+  int brc = tf_uring_acquire_buf_locked(q, len);
+  if (brc != 0) {
+    pthread_mutex_unlock(&r->mtx);
+    close(fd);
+    return brc;
+  }
+  if (kind == TF_OP_WRITE) {
+    memcpy(q->buf, data, (size_t)len);
+  }
   q->state = TF_REQ_INFLIGHT;
   q->kind = kind;
   q->fd = fd;
   q->want = len;
-  q->cap = len;
-  q->buf = buf;
   q->err = 0;
   q->out_len = 0;
   q->offset = offset;
@@ -732,7 +806,9 @@ static int32_t tf_uring_submit_common(
   q->pending_ops = 1;
   if (r->backend == TF_URING_BACKEND_POSIX) {
     r->work_q[r->work_tail] = slot;
-    r->work_tail = (r->work_tail + 1) % r->depth;
+    r->work_tail = (r->work_head == r->work_tail && r->work_count == 0)
+                       ? (r->work_tail + 1) % r->depth
+                       : (r->work_tail + 1) % r->depth;
     r->work_count++;
     pthread_cond_signal(&r->work_cv);
     pthread_mutex_unlock(&r->mtx);
@@ -741,19 +817,15 @@ static int32_t tf_uring_submit_common(
 #ifdef __linux__
   int rc = tf_uring_submit_linux_locked(r, slot);
   if (rc != 0) {
-    q->state = TF_REQ_FREE;
-    q->buf = NULL;
+    tf_uring_release_locked(r, slot);
     pthread_mutex_unlock(&r->mtx);
-    free(buf);
-    close(fd);
     return rc;
   }
   pthread_mutex_unlock(&r->mtx);
   return slot;
 #else
+  tf_uring_release_locked(r, slot);
   pthread_mutex_unlock(&r->mtx);
-  free(buf);
-  close(fd);
   return -ENOSYS;
 #endif
 }
@@ -782,7 +854,18 @@ void *tf_uring_create(int32_t depth) {
     r->reqs[i].state = TF_REQ_FREE;
     r->reqs[i].fd = -1;
   }
+  r->arena_slot_sz =
+      depth <= 256 ? TF_URING_ARENA_SLOT_LARGE : TF_URING_ARENA_SLOT_SMALL;
+  r->arena_total_sz = (size_t)depth * r->arena_slot_sz;
+  r->arena = (uint8_t *)malloc(r->arena_total_sz);
+  if (r->arena != NULL) {
+    for (int i = 0; i < depth; i++) {
+      r->reqs[i].arena_buf = r->arena + (size_t)i * r->arena_slot_sz;
+      r->reqs[i].arena_cap = (int32_t)r->arena_slot_sz;
+    }
+  }
   if (pthread_mutex_init(&r->mtx, NULL) != 0) {
+    free(r->arena);
     free(r->reqs);
     free(r->done_q);
     free(r->work_q);
@@ -791,6 +874,7 @@ void *tf_uring_create(int32_t depth) {
   }
   if (pthread_cond_init(&r->work_cv, NULL) != 0) {
     pthread_mutex_destroy(&r->mtx);
+    free(r->arena);
     free(r->reqs);
     free(r->done_q);
     free(r->work_q);
@@ -811,6 +895,7 @@ void *tf_uring_create(int32_t depth) {
     if (tf_uring_setup_posix(r) != 0) {
       pthread_cond_destroy(&r->work_cv);
       pthread_mutex_destroy(&r->mtx);
+      free(r->arena);
       free(r->reqs);
       free(r->done_q);
       free(r->work_q);
@@ -832,6 +917,7 @@ void *tf_uring_create(int32_t depth) {
 #endif
     pthread_cond_destroy(&r->work_cv);
     pthread_mutex_destroy(&r->mtx);
+    free(r->arena);
     free(r->reqs);
     free(r->done_q);
     free(r->work_q);
@@ -916,6 +1002,181 @@ int32_t tf_uring_submit_write(
     len,
     sync
   );
+}
+
+int32_t tf_uring_submit_read_batch(
+  void *handle,
+  const uint8_t *paths_buf,
+  const int32_t *path_lens,
+  const int64_t *offsets,
+  const int32_t *lens,
+  int32_t *out_slots,
+  int32_t count
+) {
+  TfUring *r = tf_uring_get(handle);
+  if (r == NULL) return -EBADF;
+  if (count <= 0) return 0;
+
+  int32_t submitted = 0;
+  int32_t path_pos = 0;
+  int32_t base = 0;
+  while (base < count) {
+    int32_t chunk = count - base;
+    if (chunk > TF_URING_BATCH_CHUNK) chunk = TF_URING_BATCH_CHUNK;
+    int fds[TF_URING_BATCH_CHUNK];
+    for (int32_t i = 0; i < chunk; i++) {
+      int32_t idx = base + i;
+      int32_t plen = path_lens[idx];
+      if (lens[idx] < 0 || offsets[idx] < 0) {
+        fds[i] = -EINVAL;
+      } else {
+        fds[i] = tf_uring_open_path(paths_buf + path_pos, plen, O_RDONLY);
+      }
+      if (plen > 0) path_pos += plen;
+    }
+
+    int need_wake = 0;
+    int posix_enqueued = 0;
+#ifdef __linux__
+    unsigned linux_sqes = 0;
+    unsigned linux_saved_tail = 0;
+    int linux_slots[TF_URING_BATCH_CHUNK];
+    int linux_n = 0;
+#endif
+
+    pthread_mutex_lock(&r->mtx);
+    for (int32_t i = 0; i < chunk; i++) {
+      int32_t idx = base + i;
+      int fd = fds[i];
+      if (fd < 0) {
+        out_slots[idx] = fd;
+        continue;
+      }
+      int slot = tf_uring_alloc_slot_locked(r);
+      if (slot < 0) {
+        close(fd);
+        out_slots[idx] = -EBUSY;
+        continue;
+      }
+      int32_t len = lens[idx];
+      if (len == 0) {
+        TfReq *z = &r->reqs[slot];
+        z->state = TF_REQ_INFLIGHT;
+        z->kind = TF_OP_READ;
+        z->fd = -1;
+        z->want = 0;
+        z->cap = 0;
+        z->buf = NULL;
+        z->using_arena = 0;
+        z->offset = offsets[idx];
+        z->need_sync = 0;
+        z->pending_ops = 0;
+        z->err = 0;
+        z->out_len = 0;
+        close(fd);
+        tf_uring_finish_locked(r, slot);
+        out_slots[idx] = slot;
+        need_wake = 1;
+        submitted++;
+        continue;
+      }
+      TfReq *q = &r->reqs[slot];
+      int brc = tf_uring_acquire_buf_locked(q, len);
+      if (brc != 0) {
+        close(fd);
+        out_slots[idx] = brc;
+        continue;
+      }
+      q->state = TF_REQ_INFLIGHT;
+      q->kind = TF_OP_READ;
+      q->fd = fd;
+      q->want = len;
+      q->err = 0;
+      q->out_len = 0;
+      q->offset = offsets[idx];
+      q->need_sync = 0;
+      q->pending_ops = 1;
+      if (r->backend == TF_URING_BACKEND_POSIX) {
+        r->work_q[r->work_tail] = slot;
+        r->work_tail = (r->work_tail + 1) % r->depth;
+        r->work_count++;
+        out_slots[idx] = slot;
+        posix_enqueued++;
+        submitted++;
+      } else {
+#ifdef __linux__
+        unsigned nsqe = 0, stail = 0;
+        int prc = tf_uring_prepare_sqe_locked(r, slot, &nsqe, &stail);
+        if (prc != 0) {
+          tf_uring_release_locked(r, slot);
+          out_slots[idx] = prc;
+        } else {
+          if (linux_sqes == 0) linux_saved_tail = stail;
+          linux_sqes += nsqe;
+          linux_slots[linux_n++] = idx;
+          out_slots[idx] = slot;
+          submitted++;
+        }
+#else
+        tf_uring_release_locked(r, slot);
+        out_slots[idx] = -ENOSYS;
+#endif
+      }
+    }
+    if (posix_enqueued > 0) {
+      pthread_cond_broadcast(&r->work_cv);
+    }
+#ifdef __linux__
+    if (linux_sqes > 0) {
+      int rc;
+      do {
+        rc = tf_uring_enter_raw(r, linux_sqes, 0, 0);
+      } while (rc < 0 && errno == EINTR);
+      if (rc < 0) {
+        int e = errno;
+        __atomic_store_n(r->sq_tail, linux_saved_tail, __ATOMIC_RELEASE);
+        for (int k = 0; k < linux_n; k++) {
+          int32_t idx = linux_slots[k];
+          int slot = out_slots[idx];
+          tf_uring_release_locked(r, slot);
+          out_slots[idx] = -e;
+          submitted--;
+        }
+      }
+    }
+#endif
+    pthread_mutex_unlock(&r->mtx);
+    if (need_wake) tf_uring_wake(r);
+    base += chunk;
+  }
+  return submitted;
+}
+
+int32_t tf_uring_reap_batch(
+  void *handle,
+  int32_t *out_slots,
+  int32_t *out_lens,
+  int32_t *out_errs,
+  int32_t max_count
+) {
+  TfUring *r = tf_uring_get(handle);
+  if (r == NULL || max_count <= 0) return 0;
+  pthread_mutex_lock(&r->mtx);
+#ifdef __linux__
+  if (r->backend == TF_URING_BACKEND_IO_URING) tf_uring_reap_cqe_locked(r);
+#endif
+  int32_t n = 0;
+  while (n < max_count && r->done_count > 0) {
+    int slot = r->done_q[r->done_head];
+    r->done_head = (r->done_head + 1) % r->depth;
+    r->done_count--;
+    out_slots[n] = slot;
+    out_lens[n] = r->reqs[slot].out_len;
+    out_errs[n] = r->reqs[slot].err;
+    n++;
+  }
+  pthread_mutex_unlock(&r->mtx);
+  return n;
 }
 
 int32_t tf_uring_harvest(void *handle) {
@@ -1055,6 +1316,12 @@ void tf_uring_close(void *handle) {
       ts.tv_nsec = 1000000L; /* 1ms */
       nanosleep(&ts, NULL);
     }
+#ifdef __linux__
+    if (r->buffers_registered) {
+      syscall(__NR_io_uring_register, r->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
+      r->buffers_registered = 0;
+    }
+#endif
     close(r->ring_fd);
     r->ring_fd = -1;
     if (r->sqes != NULL) munmap(r->sqes, r->sqes_sz);
@@ -1067,7 +1334,14 @@ void tf_uring_close(void *handle) {
 #endif
   /* 3) 释放 payload buffer / fd，关闭 pipe 写端（读端由 MoonBit 的 RawFd 拥有）。 */
   pthread_mutex_lock(&r->mtx);
-  for (int i = 0; i < r->depth; i++) tf_uring_release_locked(r, i);
+  for (int i = 0; i < r->depth; i++) {
+    tf_uring_release_locked(r, i);
+    if (r->reqs[i].overflow_buf != NULL) {
+      free(r->reqs[i].overflow_buf);
+      r->reqs[i].overflow_buf = NULL;
+      r->reqs[i].overflow_cap = 0;
+    }
+  }
   pthread_mutex_unlock(&r->mtx);
   if (r->signal_fd >= 0) close(r->signal_fd);
   r->signal_fd = -1;
@@ -1075,6 +1349,7 @@ void tf_uring_close(void *handle) {
   r->notify_fd = -1;
   pthread_cond_destroy(&r->work_cv);
   pthread_mutex_destroy(&r->mtx);
+  free(r->arena);
   free(r->reqs);
   free(r->done_q);
   free(r->work_q);

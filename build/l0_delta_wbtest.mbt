@@ -712,8 +712,9 @@ async test "l0 slab: tiered compaction preserves L1, merges L0, updates routing_
   // With non-zero grace, superseded objects are pending in _gc/pending.json and not yet deleted
   assert_eq(mem.get("l0tier/_gc/pending.json") is Some(_), true)
   assert_eq(mem.get(segment_slab_key("l0tier", seg_ids[0])) is Some(_), true)
-  // _heads/ older than mid1 were GC'd
-  assert_eq(mem.list("l0tier/_heads/").length(), 1)
+  // CAS-capable MemStore publishes directly via _head_ptr with 0 _heads/ entries
+  assert_eq(mem.list("l0tier/_heads/").length(), 0)
+  assert_eq(@store.read_head(mem, "l0tier", ""), mid1)
 
   // Ingest 3 more L0 segments -> total 10 segments: [L1(15), L0(4) x 9]
   for b in 10..<13 {
@@ -762,5 +763,6 @@ async test "l0 slab: tiered compaction preserves L1, merges L0, updates routing_
       }
     None => ()
   }
-  assert_eq(mem.list("l0tier/_heads/").length(), 1)
+  assert_eq(mem.list("l0tier/_heads/").length(), 0)
+  assert_eq(@store.read_head(mem, "l0tier", ""), mid2)
 }

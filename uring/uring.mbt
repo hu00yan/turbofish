@@ -116,12 +116,36 @@ extern "C" fn tf_uring_close_raw(handle : TfUringHandle) -> Unit = "tf_uring_clo
 extern "C" fn tf_uring_next_tmp_id_raw() -> Int = "tf_uring_next_tmp_id"
 
 ///|
+#borrow(data)
+extern "C" fn tf_uring_bytes_ptr_raw(data : Bytes) -> Int64 = "tf_uring_bytes_ptr"
+
+///|
+#borrow(fds)
+extern "C" fn tf_uring_register_files_raw(
+  handle : TfUringHandle,
+  fds : FixedArray[Int],
+  count : Int,
+) -> Int = "tf_uring_register_files"
+
+///|
+#borrow(ptrs, lens)
+extern "C" fn tf_uring_writev_fd_raw(
+  handle : TfUringHandle,
+  fd : Int,
+  offset : Int64,
+  ptrs : FixedArray[Int64],
+  lens : FixedArray[Int],
+  iovcnt : Int,
+) -> Int = "tf_uring_writev_fd"
+
+///|
 struct ReqWaiter {
   want_data : Bool
   mut done : Bool
   mut len : Int
   mut err : Int
   mut data : Bytes?
+  mut keep_alive : Array[Bytes]?
 }
 
 ///|
@@ -378,7 +402,9 @@ async fn UringEngine::collect_waiters(
     if idx < outs.length() {
       outs[idx] = w.data
     }
+    ignore(w.keep_alive)
     w.data = None
+    w.keep_alive = None
   }
   (lens, errs)
 }
@@ -453,6 +479,7 @@ pub async fn UringEngine::read_range(
     len: -1,
     err: 0,
     data: None,
+    keep_alive: None,
   }
   self.active_reqs[slot] = Some(w)
   self.in_flight += 1
@@ -524,6 +551,7 @@ pub async fn UringEngine::read_ranges_batch(
           len: -1,
           err: 0,
           data: None,
+          keep_alive: None,
         }
         self.active_reqs[slot] = Some(w)
         self.in_flight += 1
@@ -565,6 +593,7 @@ pub async fn UringEngine::write_file_atomic(
     len: -1,
     err: 0,
     data: None,
+    keep_alive: None,
   }
   self.active_reqs[slot] = Some(w)
   self.in_flight += 1
@@ -600,6 +629,77 @@ pub fn UringEngine::file_size(self : UringEngine, path : String) -> Int64? {
     None
   } else {
     Some(size)
+  }
+}
+
+///|
+/// 注册固定 fd 列表（Linux `IORING_REGISTER_FILES`；macOS/POSIX 上无操作返回 `0`）。
+/// 传入空数组可注销已注册的 fd。成功返回 `0`，失败返回负 errno。
+pub fn UringEngine::register_files(self : UringEngine, fds : Array[Int]) -> Int {
+  self.ensure_open()
+  let n = fds.length()
+  let arr : FixedArray[Int] = FixedArray::make(n, -1)
+  for i in 0..<n {
+    arr[i] = fds[i]
+  }
+  tf_uring_register_files_raw(self.handle, arr, n)
+}
+
+///|
+/// 向量化异步写已打开的 `fd`（Linux 上走 `IORING_OP_WRITEV`，macOS/POSIX 上走
+/// `pwritev`）：把 `parts` 多个 `Bytes` 切片直接写入 `offset` 处，无需中间 `memcpy`。
+/// 调用方仍持有 `fd`（本函数不会关闭 `fd`）。成功返回写入字节数（`>= 0`），失败返回负值。
+pub async fn UringEngine::writev_parts(
+  self : UringEngine,
+  fd : Int,
+  offset : Int,
+  parts : Array[Bytes],
+) -> Int {
+  self.ensure_open()
+  if fd < 0 || offset < 0 {
+    return -1
+  }
+  let n = parts.length()
+  let ptrs : FixedArray[Int64] = FixedArray::make(n, 0L)
+  let lens : FixedArray[Int] = FixedArray::make(n, 0)
+  for i in 0..<n {
+    ptrs[i] = tf_uring_bytes_ptr_raw(parts[i])
+    lens[i] = parts[i].length()
+  }
+  self.wait_slot_capacity(1)
+  let slot = tf_uring_writev_fd_raw(
+    self.handle,
+    fd,
+    offset.to_int64(),
+    ptrs,
+    lens,
+    n,
+  )
+  if slot < 0 {
+    return slot
+  }
+  let w : ReqWaiter = {
+    want_data: false,
+    done: false,
+    len: -1,
+    err: 0,
+    data: None,
+    keep_alive: Some(parts),
+  }
+  self.active_reqs[slot] = Some(w)
+  self.in_flight += 1
+  let waiters : Array[ReqWaiter] = [w]
+  let targets : Array[Int] = [0]
+  let outs : Array[Bytes?] = Array::make(0, None)
+  let (out_lens, errs) = self.collect_waiters(waiters, targets, outs)
+  if out_lens[0] < 0 {
+    if errs[0] > 0 {
+      -errs[0]
+    } else {
+      -1
+    }
+  } else {
+    out_lens[0]
   }
 }
 

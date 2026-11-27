@@ -44,6 +44,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -52,7 +53,21 @@
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
-#include <sys/uio.h>
+#ifndef IORING_SETUP_SQPOLL
+#define IORING_SETUP_SQPOLL (1U << 1)
+#endif
+#ifndef IORING_SETUP_COOP_TASKRUN
+#define IORING_SETUP_COOP_TASKRUN (1U << 8)
+#endif
+#ifndef IORING_SETUP_SINGLE_ISSUER
+#define IORING_SETUP_SINGLE_ISSUER (1U << 12)
+#endif
+#ifndef IORING_SQ_NEED_WAKEUP
+#define IORING_SQ_NEED_WAKEUP (1U << 0)
+#endif
+#ifndef IORING_ENTER_SQ_WAKEUP
+#define IORING_ENTER_SQ_WAKEUP (1U << 1)
+#endif
 #endif
 
 #define TF_URING_BACKEND_IO_URING 0
@@ -64,6 +79,7 @@
 
 #define TF_OP_READ 0
 #define TF_OP_WRITE 1
+#define TF_OP_WRITEV 2
 
 /* POSIX 回退路径的 worker 数量：固定 4 个（小文件随机读的甜点）。 */
 #define TF_POSIX_WORKERS 4
@@ -96,6 +112,10 @@ typedef struct {
   int32_t cap;
   int32_t need_sync;   /* 写请求是否 fsync */
   int32_t pending_ops; /* io_uring: 该请求还剩几个 CQE（写 + fsync 链接 = 2） */
+  int32_t owns_fd;     /* 1 = 完成/释放时 close(fd)；0 = 调用方持有 fd */
+  struct iovec *iov;   /* WRITEV 的 iovec 数组（按槽位复用） */
+  int32_t iov_cap;
+  int32_t iov_cnt;
 } TfReq;
 
 struct TfUring {
@@ -110,6 +130,7 @@ struct TfUring {
   size_t arena_slot_sz;
   size_t arena_total_sz;
   int buffers_registered;
+  int files_registered;
   int *done_q;
   int done_head, done_tail, done_count;
   int *work_q;
@@ -119,6 +140,7 @@ struct TfUring {
   int nworkers;
 #ifdef __linux__
   int ring_fd;
+  int sqpoll_enabled;
   unsigned *sq_head;
   unsigned *sq_tail;
   unsigned *sq_ring_mask;
@@ -284,9 +306,11 @@ static void tf_uring_release_locked(TfUring *r, int slot) {
   q->buf = NULL;
   q->using_arena = 0;
   if (q->fd >= 0) {
-    close(q->fd);
+    if (q->owns_fd) close(q->fd);
     q->fd = -1;
   }
+  q->owns_fd = 0;
+  q->iov_cnt = 0;
   q->state = TF_REQ_FREE;
   q->want = 0;
   q->out_len = 0;
@@ -354,6 +378,35 @@ static void tf_uring_posix_run_job(TfUring *r, int slot) {
       if (n == 0) break; /* EOF */
       total += (int32_t)n;
     }
+  } else if (q->kind == TF_OP_WRITEV) {
+    int iov_idx = 0;
+    while (total < q->want && iov_idx < q->iov_cnt) {
+      ssize_t n = pwritev(
+        q->fd,
+        q->iov + iov_idx,
+        q->iov_cnt - iov_idx,
+        (off_t)(q->offset + total)
+      );
+      if (n < 0) {
+        if (errno == EINTR) continue;
+        err = errno;
+        total = -1;
+        break;
+      }
+      if (n == 0) break;
+      total += (int32_t)n;
+      size_t rem = (size_t)n;
+      while (rem > 0 && iov_idx < q->iov_cnt) {
+        if (rem < q->iov[iov_idx].iov_len) {
+          q->iov[iov_idx].iov_base = (uint8_t *)q->iov[iov_idx].iov_base + rem;
+          q->iov[iov_idx].iov_len -= rem;
+          rem = 0;
+        } else {
+          rem -= q->iov[iov_idx].iov_len;
+          iov_idx++;
+        }
+      }
+    }
   } else {
     while (total < q->want) {
       ssize_t n = pwrite(
@@ -383,7 +436,7 @@ static void tf_uring_posix_run_job(TfUring *r, int slot) {
     }
   }
   if (q->fd >= 0) {
-    close(q->fd);
+    if (q->owns_fd) close(q->fd);
     q->fd = -1;
   }
   pthread_mutex_lock(&r->mtx);
@@ -449,10 +502,28 @@ static int tf_uring_enter_raw(
 
 static int tf_uring_setup_linux(TfUring *r, int entries) {
   struct io_uring_params p;
+  const char *sqpoll_env = getenv("TF_URING_SQPOLL");
+  int use_sqpoll = (sqpoll_env != NULL && strcmp(sqpoll_env, "1") == 0);
+  unsigned base_flags = IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_COOP_TASKRUN;
+  unsigned desired_flags =
+      base_flags | (use_sqpoll ? IORING_SETUP_SQPOLL : 0U);
+
   memset(&p, 0, sizeof(p));
+  p.flags = desired_flags;
+  if (use_sqpoll) p.sq_thread_idle = 2000;
   int fd = (int)syscall(__NR_io_uring_setup, (unsigned)entries, &p);
+  if (fd < 0 && (errno == EINVAL || errno == EPERM) && use_sqpoll) {
+    memset(&p, 0, sizeof(p));
+    p.flags = base_flags;
+    fd = (int)syscall(__NR_io_uring_setup, (unsigned)entries, &p);
+  }
+  if (fd < 0 && (errno == EINVAL || errno == EPERM)) {
+    memset(&p, 0, sizeof(p));
+    fd = (int)syscall(__NR_io_uring_setup, (unsigned)entries, &p);
+  }
   if (fd < 0) return -errno;
   r->ring_fd = fd;
+  r->sqpoll_enabled = (p.flags & IORING_SETUP_SQPOLL) != 0;
 
   size_t sq_ring_sz = p.sq_off.array + p.sq_entries * sizeof(unsigned);
   size_t cq_ring_sz =
@@ -629,7 +700,7 @@ static void tf_uring_reap_cqe_locked(TfUring *r) {
         q->pending_ops--;
         if (q->pending_ops <= 0) {
           if (q->fd >= 0) {
-            close(q->fd);
+            if (q->owns_fd) close(q->fd);
             q->fd = -1;
           }
           if (q->out_len > q->want) q->out_len = q->want;
@@ -669,6 +740,13 @@ static int tf_uring_prepare_sqe_locked(
     sqe->len = (uint32_t)q->want;
     sqe->off = (uint64_t)q->offset;
     sqe->user_data = (uint64_t)slot;
+  } else if (q->kind == TF_OP_WRITEV) {
+    sqe->opcode = IORING_OP_WRITEV;
+    sqe->fd = q->fd;
+    sqe->addr = (uint64_t)(uintptr_t)q->iov;
+    sqe->len = (uint32_t)q->iov_cnt;
+    sqe->off = (uint64_t)q->offset;
+    sqe->user_data = (uint64_t)slot;
   } else {
     if (r->buffers_registered && q->using_arena) {
       sqe->opcode = IORING_OP_WRITE_FIXED;
@@ -700,15 +778,29 @@ static int tf_uring_prepare_sqe_locked(
   return 0;
 }
 
+static int tf_uring_enter_submit_locked(TfUring *r, unsigned want_submit) {
+  int rc = 0;
+  if (r->sqpoll_enabled) {
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (__atomic_load_n(r->sq_flags, __ATOMIC_ACQUIRE) & IORING_SQ_NEED_WAKEUP) {
+      do {
+        rc = tf_uring_enter_raw(r, want_submit, 0, IORING_ENTER_SQ_WAKEUP);
+      } while (rc < 0 && errno == EINTR);
+    }
+  } else {
+    do {
+      rc = tf_uring_enter_raw(r, want_submit, 0, 0);
+    } while (rc < 0 && errno == EINTR);
+  }
+  return rc;
+}
+
 /* 把 1 个（或链接的 2 个）op 提交进 ring 并 enter。调用方持有 mtx。 */
 static int tf_uring_submit_linux_locked(TfUring *r, int slot) {
   unsigned want_submit = 0, saved1 = 0;
   int prc = tf_uring_prepare_sqe_locked(r, slot, &want_submit, &saved1);
   if (prc != 0) return prc;
-  int rc;
-  do {
-    rc = tf_uring_enter_raw(r, want_submit, 0, 0);
-  } while (rc < 0 && errno == EINTR);
+  int rc = tf_uring_enter_submit_locked(r, want_submit);
   if (rc < 0) {
     int e = errno;
     /* 回滚 SQ 游标，避免后续 enter 提交一条无效 op。 */
@@ -758,6 +850,7 @@ static int32_t tf_uring_submit_common(
     z->state = TF_REQ_INFLIGHT;
     z->kind = kind;
     z->fd = fd;
+    z->owns_fd = 0;
     z->want = 0;
     z->cap = 0;
     z->buf = NULL;
@@ -798,6 +891,7 @@ static int32_t tf_uring_submit_common(
   q->state = TF_REQ_INFLIGHT;
   q->kind = kind;
   q->fd = fd;
+  q->owns_fd = 1;
   q->want = len;
   q->err = 0;
   q->out_len = 0;
@@ -1004,6 +1098,162 @@ int32_t tf_uring_submit_write(
   );
 }
 
+int64_t tf_uring_bytes_ptr(const uint8_t *data) {
+  return (int64_t)(uintptr_t)data;
+}
+
+int32_t tf_uring_register_files(
+  void *handle,
+  const int32_t *fds,
+  int32_t count
+) {
+  TfUring *r = tf_uring_get(handle);
+  if (r == NULL) return -EBADF;
+  if (count < 0) return -EINVAL;
+#ifdef __linux__
+  if (r->backend == TF_URING_BACKEND_IO_URING && r->ring_fd >= 0) {
+    pthread_mutex_lock(&r->mtx);
+    if (r->files_registered) {
+      syscall(__NR_io_uring_register, r->ring_fd, IORING_UNREGISTER_FILES, NULL, 0);
+      r->files_registered = 0;
+    }
+    if (count > 0 && fds != NULL) {
+      if (syscall(
+            __NR_io_uring_register,
+            r->ring_fd,
+            IORING_REGISTER_FILES,
+            fds,
+            (unsigned)count
+          ) < 0) {
+        int e = errno;
+        pthread_mutex_unlock(&r->mtx);
+        return -e;
+      }
+      r->files_registered = 1;
+    }
+    pthread_mutex_unlock(&r->mtx);
+  }
+#else
+  (void)fds;
+  (void)count;
+#endif
+  return 0;
+}
+
+int32_t tf_uring_writev_fd(
+  void *handle,
+  int32_t fd,
+  int64_t offset,
+  const int64_t *ptrs,
+  const int32_t *lens,
+  int32_t iovcnt
+) {
+  TfUring *r = tf_uring_get(handle);
+  if (r == NULL) return -EBADF;
+  if (fd < 0 || offset < 0 || iovcnt < 0) return -EINVAL;
+  if (iovcnt > 0 && (ptrs == NULL || lens == NULL)) return -EINVAL;
+
+  int32_t total_want = 0;
+  int32_t non_empty = 0;
+  for (int32_t i = 0; i < iovcnt; i++) {
+    if (lens[i] < 0) return -EINVAL;
+    if (lens[i] > 0) {
+      if (ptrs[i] == 0) return -EINVAL;
+      if (lens[i] > INT32_MAX - total_want) return -EOVERFLOW;
+      total_want += lens[i];
+      non_empty++;
+    }
+  }
+
+  pthread_mutex_lock(&r->mtx);
+  int slot = tf_uring_alloc_slot_locked(r);
+  if (slot < 0) {
+    pthread_mutex_unlock(&r->mtx);
+    return -EBUSY;
+  }
+
+  if (total_want == 0) {
+    TfReq *z = &r->reqs[slot];
+    z->state = TF_REQ_INFLIGHT;
+    z->kind = TF_OP_WRITEV;
+    z->fd = fd;
+    z->owns_fd = 0;
+    z->want = 0;
+    z->cap = 0;
+    z->buf = NULL;
+    z->using_arena = 0;
+    z->offset = offset;
+    z->need_sync = 0;
+    z->pending_ops = 0;
+    z->err = 0;
+    z->out_len = 0;
+    z->iov_cnt = 0;
+    tf_uring_finish_locked(r, slot);
+    pthread_mutex_unlock(&r->mtx);
+    tf_uring_wake(r);
+    return slot;
+  }
+
+  TfReq *q = &r->reqs[slot];
+  if (q->iov_cap < non_empty) {
+    struct iovec *niov = (struct iovec *)realloc(
+      q->iov,
+      (size_t)non_empty * sizeof(struct iovec)
+    );
+    if (niov == NULL) {
+      pthread_mutex_unlock(&r->mtx);
+      return -ENOMEM;
+    }
+    q->iov = niov;
+    q->iov_cap = non_empty;
+  }
+  int32_t k = 0;
+  for (int32_t i = 0; i < iovcnt; i++) {
+    if (lens[i] > 0) {
+      q->iov[k].iov_base = (void *)(uintptr_t)ptrs[i];
+      q->iov[k].iov_len = (size_t)lens[i];
+      k++;
+    }
+  }
+  q->iov_cnt = non_empty;
+  q->buf = NULL;
+  q->using_arena = 0;
+  q->cap = 0;
+  q->state = TF_REQ_INFLIGHT;
+  q->kind = TF_OP_WRITEV;
+  q->fd = fd;
+  q->owns_fd = 0;
+  q->want = total_want;
+  q->err = 0;
+  q->out_len = 0;
+  q->offset = offset;
+  q->need_sync = 0;
+  q->pending_ops = 1;
+
+  if (r->backend == TF_URING_BACKEND_POSIX) {
+    r->work_q[r->work_tail] = slot;
+    r->work_tail = (r->work_tail + 1) % r->depth;
+    r->work_count++;
+    pthread_cond_signal(&r->work_cv);
+    pthread_mutex_unlock(&r->mtx);
+    return slot;
+  }
+#ifdef __linux__
+  int rc = tf_uring_submit_linux_locked(r, slot);
+  if (rc != 0) {
+    tf_uring_release_locked(r, slot);
+    pthread_mutex_unlock(&r->mtx);
+    return rc;
+  }
+  pthread_mutex_unlock(&r->mtx);
+  return slot;
+#else
+  tf_uring_release_locked(r, slot);
+  pthread_mutex_unlock(&r->mtx);
+  return -ENOSYS;
+#endif
+}
+
 int32_t tf_uring_submit_read_batch(
   void *handle,
   const uint8_t *paths_buf,
@@ -1090,6 +1340,7 @@ int32_t tf_uring_submit_read_batch(
       q->state = TF_REQ_INFLIGHT;
       q->kind = TF_OP_READ;
       q->fd = fd;
+      q->owns_fd = 1;
       q->want = len;
       q->err = 0;
       q->out_len = 0;
@@ -1128,10 +1379,7 @@ int32_t tf_uring_submit_read_batch(
     }
 #ifdef __linux__
     if (linux_sqes > 0) {
-      int rc;
-      do {
-        rc = tf_uring_enter_raw(r, linux_sqes, 0, 0);
-      } while (rc < 0 && errno == EINTR);
+      int rc = tf_uring_enter_submit_locked(r, linux_sqes);
       if (rc < 0) {
         int e = errno;
         __atomic_store_n(r->sq_tail, linux_saved_tail, __ATOMIC_RELEASE);
@@ -1317,6 +1565,10 @@ void tf_uring_close(void *handle) {
       nanosleep(&ts, NULL);
     }
 #ifdef __linux__
+    if (r->files_registered) {
+      syscall(__NR_io_uring_register, r->ring_fd, IORING_UNREGISTER_FILES, NULL, 0);
+      r->files_registered = 0;
+    }
     if (r->buffers_registered) {
       syscall(__NR_io_uring_register, r->ring_fd, IORING_UNREGISTER_BUFFERS, NULL, 0);
       r->buffers_registered = 0;
@@ -1340,6 +1592,11 @@ void tf_uring_close(void *handle) {
       free(r->reqs[i].overflow_buf);
       r->reqs[i].overflow_buf = NULL;
       r->reqs[i].overflow_cap = 0;
+    }
+    if (r->reqs[i].iov != NULL) {
+      free(r->reqs[i].iov);
+      r->reqs[i].iov = NULL;
+      r->reqs[i].iov_cap = 0;
     }
   }
   pthread_mutex_unlock(&r->mtx);

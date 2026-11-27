@@ -346,3 +346,178 @@ async test "put_vectored 流式发送精确 Content-Length 与总载荷" {
     assert_false(client.put_vectored("seg/reject", [b"abc"]))
   }
 }
+
+///|
+test "S3Metrics prometheus formatting" {
+  let m = S3Metrics::new()
+  m.class_a_puts = 3L
+  m.class_a_lists = 1L
+  m.class_b_gets = 5L
+  m.class_b_ranges = 7L
+  m.retries_429 = 2L
+  m.retries_503 = 4L
+  m.bytes_read = 1024L
+  m.bytes_written = 512L
+  m.last_request_id = "req-abc-123"
+
+  let prom = m.metrics_prometheus("turbofish_s3")
+  assert_true(prom.contains("# TYPE turbofish_s3_class_a_puts counter"))
+  assert_true(prom.contains("turbofish_s3_class_a_puts 3\n"))
+  assert_true(prom.contains("turbofish_s3_class_a_lists 1\n"))
+  assert_true(prom.contains("turbofish_s3_class_b_gets 5\n"))
+  assert_true(prom.contains("turbofish_s3_class_b_ranges 7\n"))
+  assert_true(prom.contains("turbofish_s3_retries_429 2\n"))
+  assert_true(prom.contains("turbofish_s3_retries_503 4\n"))
+  assert_true(prom.contains("turbofish_s3_bytes_read 1024\n"))
+  assert_true(prom.contains("turbofish_s3_bytes_written 512\n"))
+}
+
+///|
+async test "S3Client traceparent propagation and Class A/B/retry metrics" {
+  let mut bound : (@http.Server, Int)? = None
+  let mut port = 19380
+  while port < 19410 && bound is None {
+    let addr = @socket.Addr::parse("127.0.0.1:\{port}")
+    let s : @http.Server? = Some(@http.Server::Server(addr)) catch { _ => None }
+    match s {
+      Some(srv) => bound = Some((srv, port))
+      None => ()
+    }
+    port += 1
+  }
+  let (server, port) = match bound {
+    Some(x) => x
+    None => panic()
+  }
+  let seen_traceparents : Array[String?] = []
+  let mut get_attempts = 0
+  let mut range_attempts = 0
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
+      server.run_forever(
+        async fn (req, body, conn) {
+          let _ = body.read_all()
+          let tp = req.headers.get(@http.CaseInsensitiveString("traceparent"))
+          seen_traceparents.push(tp)
+          if req.meth is @http.Put {
+            conn.send_response(
+              200,
+              "OK",
+              extra_headers=headers_of([
+                ("content-length", "0"),
+                ("x-amz-request-id", "req-put-1"),
+              ]),
+            )
+            conn.end_response()
+          } else if req.path.contains("list-type=2") {
+            let xml = "<?xml version=\"1.0\"?><ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>k1</Key></Contents></ListBucketResult>"
+            let xml_bytes = @utf8.encode(xml)
+            conn.send_response(
+              200,
+              "OK",
+              extra_headers=headers_of([
+                ("content-length", xml_bytes.length().to_string()),
+                ("x-amz-request-id", "req-list-1"),
+              ]),
+            )
+            conn.write(xml_bytes)
+            conn.end_response()
+          } else if req.headers.get(@http.CaseInsensitiveString("range")) is Some(_) {
+            range_attempts += 1
+            if range_attempts == 1 {
+              conn.send_response(
+                429,
+                "Too Many Requests",
+                extra_headers=headers_of([
+                  ("content-length", "0"),
+                  ("retry-after", "0"),
+                ]),
+              )
+              conn.end_response()
+            } else {
+              let part : Bytes = b"cd"
+              conn.send_response(
+                206,
+                "Partial Content",
+                extra_headers=headers_of([
+                  ("content-length", "2"),
+                  ("x-amz-request-id", "req-range-2"),
+                ]),
+              )
+              conn.write(part)
+              conn.end_response()
+            }
+          } else {
+            get_attempts += 1
+            if get_attempts == 1 {
+              conn.send_response(
+                503,
+                "Service Unavailable",
+                extra_headers=headers_of([
+                  ("content-length", "0"),
+                  ("retry-after", "0"),
+                ]),
+              )
+              conn.end_response()
+            } else {
+              let full : Bytes = b"abcdef"
+              conn.send_response(
+                200,
+                "OK",
+                extra_headers=headers_of([
+                  ("content-length", "6"),
+                  ("x-amz-request-id", "req-get-2"),
+                ]),
+              )
+              conn.write(full)
+              conn.end_response()
+            }
+          }
+        },
+        allow_failure=true,
+      )
+    }
+    let client = S3Client::new(
+      "http://127.0.0.1:\{port}",
+      "bkt",
+      "us-east-1",
+      "AKIDEXAMPLE",
+      "secret",
+      max_inflight=2,
+      max_attempts=3,
+    )
+    defer client.close()
+
+    let tp_val = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+    client.set_traceparent(Some(tp_val))
+    assert_eq(client.get_traceparent(), Some(tp_val))
+
+    client.put("k1", b"hello")
+    let got = client.get("k1")
+    assert_eq(got, Some(b"abcdef"))
+
+    client.set_traceparent(None)
+    let rng = client.get_range("k1", 2, 2)
+    assert_eq(rng, Some(b"cd"))
+    let keys = client.list("")
+    assert_eq(keys, ["k1"])
+
+    let m = client.get_metrics()
+    assert_eq(m.class_a_puts, 1L)
+    assert_eq(m.class_a_lists, 1L)
+    assert_eq(m.class_b_gets, 1L)
+    assert_eq(m.class_b_ranges, 1L)
+    assert_eq(m.retries_503, 1L)
+    assert_eq(m.retries_429, 1L)
+    assert_eq(m.bytes_written, 5L)
+    assert_true(m.bytes_read > 8L)
+    assert_eq(m.last_request_id, "req-list-1")
+
+    // First 3 requests (PUT, GET retry 503, GET 200) had traceparent; later ones did not
+    assert_true(seen_traceparents.length() >= 6)
+    assert_eq(seen_traceparents[0], Some(tp_val))
+    assert_eq(seen_traceparents[1], Some(tp_val))
+    assert_eq(seen_traceparents[2], Some(tp_val))
+    assert_eq(seen_traceparents[3], None)
+  }
+}

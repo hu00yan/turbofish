@@ -23,6 +23,85 @@ pub suberror S3ClientError {
 }
 
 ///|
+/// S3 Class A/B operation counters and retry metrics for a single client.
+/// All fields are mutable for in-place increment (no atomics needed in
+/// single-threaded async event loop).
+pub struct S3Metrics {
+  /// Class A: PUT, DELETE, LIST (cost-tier A in S3 pricing)
+  mut class_a_puts : Int64
+  mut class_a_lists : Int64
+  /// Class B: GET, HEAD (cost-tier B in S3 pricing)
+  mut class_b_gets : Int64
+  mut class_b_ranges : Int64
+  /// Retry counters per retryable status
+  mut retries_429 : Int64
+  mut retries_503 : Int64
+  /// Bytes transferred
+  mut bytes_read : Int64
+  mut bytes_written : Int64
+  /// Last x-amz-request-id seen (empty if none)
+  mut last_request_id : String
+}
+
+///|
+pub fn S3Metrics::new() -> S3Metrics {
+  {
+    class_a_puts: 0L,
+    class_a_lists: 0L,
+    class_b_gets: 0L,
+    class_b_ranges: 0L,
+    retries_429: 0L,
+    retries_503: 0L,
+    bytes_read: 0L,
+    bytes_written: 0L,
+    last_request_id: "",
+  }
+}
+
+///|
+/// Serialise metrics as Prometheus text exposition format.
+/// `ns_prefix` is prepended to each metric name (e.g. `"turbofish_s3"`).
+pub fn S3Metrics::metrics_prometheus(
+  self : S3Metrics,
+  ns_prefix : String,
+) -> String {
+  let b = StringBuilder()
+  fn line(name : String, help : String, value : Int64) {
+    b.write_string("# HELP ")
+    b.write_string(ns_prefix)
+    b.write_char('_')
+    b.write_string(name)
+    b.write_char(' ')
+    b.write_string(help)
+    b.write_char('\n')
+    b.write_string("# TYPE ")
+    b.write_string(ns_prefix)
+    b.write_char('_')
+    b.write_string(name)
+    b.write_string(" counter\n")
+    b.write_string(ns_prefix)
+    b.write_char('_')
+    b.write_string(name)
+    b.write_char(' ')
+    b.write_string(value.to_string())
+    b.write_char('\n')
+  }
+  line("class_a_puts", "Total S3 Class A PUT requests", self.class_a_puts)
+  line("class_a_lists", "Total S3 Class A LIST requests", self.class_a_lists)
+  line("class_b_gets", "Total S3 Class B GET requests", self.class_b_gets)
+  line(
+    "class_b_ranges",
+    "Total S3 Class B Range GET requests",
+    self.class_b_ranges,
+  )
+  line("retries_429", "Total S3 retries due to HTTP 429", self.retries_429)
+  line("retries_503", "Total S3 retries due to HTTP 503", self.retries_503)
+  line("bytes_read", "Total bytes read from S3", self.bytes_read)
+  line("bytes_written", "Total bytes written to S3", self.bytes_written)
+  b.to_string()
+}
+
+///|
 /// 单个连接槽位（持久连接 + 串行锁）
 pub struct S3Slot {
   mut client : @http.Client?
@@ -118,6 +197,10 @@ pub struct S3Client {
   mut conditional_writes_supported : Bool
   mut lease_coordinator : ClientLeaseHandler?
   mut owner_id : String
+  /// Per-client observability counters (Class A/B + retry/bytes)
+  metrics : S3Metrics
+  /// Optional W3C traceparent to propagate on outgoing requests
+  mut traceparent : String?
 }
 
 ///|
@@ -161,6 +244,8 @@ pub fn S3Client::new(
     conditional_writes_supported: true,
     lease_coordinator: None,
     owner_id: "s3client-default",
+    metrics: S3Metrics::new(),
+    traceparent: None,
   }
 }
 
@@ -212,6 +297,24 @@ pub fn S3Client::close(self : S3Client) -> Unit {
       None => ()
     }
   }
+}
+
+///|
+/// Expose the per-client S3 metrics counters.
+pub fn S3Client::get_metrics(self : S3Client) -> S3Metrics {
+  self.metrics
+}
+
+///|
+/// Set (or clear) the W3C traceparent header to propagate on outgoing requests.
+pub fn S3Client::set_traceparent(self : S3Client, tp : String?) -> Unit {
+  self.traceparent = tp
+}
+
+///|
+/// Get the current traceparent value.
+pub fn S3Client::get_traceparent(self : S3Client) -> String? {
+  self.traceparent
 }
 
 // ---------- URL / 请求构造 ----------
@@ -500,6 +603,11 @@ async fn S3Client::raw_send_parts(
     }
     headers.set(@http.CaseInsensitiveString(name), h.1)
   }
+  // Propagate W3C traceparent header when present
+  match self.traceparent {
+    Some(tp) => headers.set(@http.CaseInsensitiveString("traceparent"), tp)
+    None => ()
+  }
   let mut total_len = 0L
   for p in parts {
     total_len += p.length().to_int64()
@@ -537,6 +645,12 @@ async fn S3Client::raw_send_parts(
   match attempt {
     Ok(r) => {
       slot.lock.release()
+      self.metrics.bytes_written += total_len
+      self.metrics.bytes_read += r.body.length().to_int64()
+      match header_get(r.headers, "x-amz-request-id") {
+        Some(rid) => self.metrics.last_request_id = rid
+        None => ()
+      }
       r
     }
     Err(e) => {
@@ -664,6 +778,15 @@ async fn S3Client::send_parts(
         Err(e) => raise e
       }
     }
+    match res {
+      Ok(r) =>
+        if r.status == 429 {
+          self.metrics.retries_429 += 1L
+        } else if r.status == 503 {
+          self.metrics.retries_503 += 1L
+        }
+      Err(_) => ()
+    }
     let retry_after = match res {
       Ok(r) => header_get(r.headers, "retry-after")
       Err(_) => None
@@ -715,6 +838,7 @@ fn slice_bytes(body : Bytes, offset : Int, len : Int) -> Bytes {
 ///|
 /// GetObject：200/206 → Some(body)；404/416 → None；其他非 2xx → raise。
 pub async fn S3Client::get(self : S3Client, key : String) -> Bytes? {
+  self.metrics.class_b_gets += 1L
   let r = self.send(fn() { self.build_get(key, None) })
   if r.status == 200 || r.status == 206 {
     Some(r.body)
@@ -743,6 +867,7 @@ pub async fn S3Client::get_range(
   if len <= 0 {
     return Some(Bytes::make(0, b'\x00'))
   }
+  self.metrics.class_b_ranges += 1L
   let r = self.send(fn() { self.build_get(key, Some(range_header(offset, len))) })
   match r.status {
     200 => Some(slice_bytes(r.body, offset, len))
@@ -763,6 +888,7 @@ pub async fn S3Client::put(
   key : String,
   body : Bytes,
 ) -> Unit {
+  self.metrics.class_a_puts += 1L
   let r = self.send(fn() { self.build_put(key, body, None, None) })
   ensure_ok("PUT " + key, r)
 }
@@ -775,6 +901,7 @@ pub async fn S3Client::put_vectored(
   key : String,
   parts : Array[Bytes],
 ) -> Bool {
+  self.metrics.class_a_puts += 1L
   let r = self.send_parts(
     fn() { self.build_put_vectored(key) },
     Some(parts),
@@ -796,6 +923,7 @@ pub async fn S3Client::put_if_match(
   expected : String?,
 ) -> Bool {
   if self.conditional_writes_supported {
+    self.metrics.class_a_puts += 1L
     let r = self.send(fn() {
       match expected {
         None => self.build_put(key, body, None, Some("*"))
@@ -903,6 +1031,7 @@ pub async fn S3Client::list(
   let mut token : String? = None
   let mut pages = 0
   while true {
+    self.metrics.class_a_lists += 1L
     let r = self.send(fn() { self.build_list(prefix, DEFAULT_MAX_KEYS, token) })
     if !is_ok_status(r.status) {
       raise S3ClientError::HttpStatus(

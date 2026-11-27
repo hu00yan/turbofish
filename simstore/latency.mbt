@@ -69,7 +69,7 @@ fn SimStore::should_fail(self : SimStore, p : Double) -> Bool {
 }
 
 ///|
-/// S3 请求的额外延迟：WAN jitter + 随机 spike + 重试/backoff。
+/// S3 请求的额外延迟：WAN jitter + 随机/相关突发 spike + 重试/backoff。
 /// 默认全部为 0，不改变既有确定性；开启后按固定 rng 顺序采样。
 fn SimStore::extra_s3_latency(self : SimStore) -> Double {
   let mut d = 0.0
@@ -79,9 +79,34 @@ fn SimStore::extra_s3_latency(self : SimStore) -> Double {
       self.cfg.s3_ttfb_lognormal_sigma,
     )
   }
-  if self.cfg.spike_probability > 0.0 &&
+  let mult = if self.cfg.spike_multiplier > 0.0 {
+    self.cfg.spike_multiplier
+  } else {
+    1.0
+  }
+  let burst_win = self.cfg.burst_window_ops
+  let mut in_burst = false
+  if burst_win > 0 && self.burst_remaining_ops > 0 {
+    self.burst_remaining_ops -= 1
+    in_burst = true
+    let base_spike = if self.cfg.spike_p50_us > 0.0 {
+      self.cfg.spike_p50_us
+    } else {
+      self.cfg.s3_get_ttfb_p50_us
+    }
+    d += self.sample_lognormal_sigma(base_spike * mult, 0.7)
+  } else if self.cfg.spike_probability > 0.0 &&
     self.rng.next_f64() < self.cfg.spike_probability {
-    d += self.sample_lognormal_sigma(self.cfg.spike_p50_us, 0.7)
+    if burst_win > 1 {
+      self.burst_remaining_ops = burst_win - 1
+      in_burst = true
+    }
+    let base_spike = if self.cfg.spike_p50_us > 0.0 {
+      self.cfg.spike_p50_us
+    } else {
+      self.cfg.s3_get_ttfb_p50_us
+    }
+    d += self.sample_lognormal_sigma(base_spike * mult, 0.7)
   }
   if self.cfg.retry_probability > 0.0 &&
     self.rng.next_f64() < self.cfg.retry_probability {
@@ -96,6 +121,12 @@ fn SimStore::extra_s3_latency(self : SimStore) -> Double {
     } else {
       100000.0
     }
+    let p503 = if in_burst && self.cfg.throttle_503_probability > 0.0 {
+      let scaled = self.cfg.throttle_503_probability * mult
+      if scaled > 0.95 { 0.95 } else { scaled }
+    } else {
+      self.cfg.throttle_503_probability
+    }
     let mut attempt = 0
     while attempt < max_r {
       let r = self.rng.next_f64()
@@ -103,16 +134,18 @@ fn SimStore::extra_s3_latency(self : SimStore) -> Double {
         self.throttled_429 += 1
         self.retries += 1
         self.last_http_status = 429
-        let mult = (1 << attempt).to_double()
-        d += base * mult
+        let mult_bo = (1 << attempt).to_double()
+        d += base * mult_bo
         attempt += 1
-      } else if r < self.cfg.throttle_429_probability +
-        self.cfg.throttle_503_probability {
+      } else if r < self.cfg.throttle_429_probability + p503 {
         self.throttled_503 += 1
         self.retries += 1
         self.last_http_status = 503
-        let mult = (1 << attempt).to_double()
-        d += base * mult
+        if burst_win > 1 && self.burst_remaining_ops == 0 {
+          self.burst_remaining_ops = burst_win - 1
+        }
+        let mult_bo = (1 << attempt).to_double()
+        d += base * mult_bo
         attempt += 1
       } else {
         self.last_http_status = 200

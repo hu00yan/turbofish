@@ -26,6 +26,8 @@ pub(all) enum InjectedFault {
   TruncatedRangeGet(Int)
   PaginationFault(String)
   LatencySpike(Double)
+  CorruptEtag(String) // mismatched ETag / corrupt header simulation
+  LeaseExpired(String) // clock-skew / lease expiry before CAS
 }
 
 ///|
@@ -41,6 +43,8 @@ pub fn InjectedFault::to_string(self : InjectedFault) -> String {
     TruncatedRangeGet(n) => "TruncatedRangeGet(-\{n}B)"
     PaginationFault(msg) => "PaginationFault: \{msg}"
     LatencySpike(us) => "LatencySpike(+\{us}us)"
+    CorruptEtag(msg) => "412 CorruptEtag: \{msg}"
+    LeaseExpired(msg) => "412 LeaseExpired: \{msg}"
   }
 }
 
@@ -318,6 +322,49 @@ pub fn FaultRule::pagination_fault(
     key_prefix,
     probability,
     fault: PaginationFault(msg),
+    latency_us,
+    max_triggers,
+    triggered_count: 0,
+  }
+}
+
+///|
+pub fn FaultRule::corrupt_etag(
+  name~ : String = "corrupt-etag",
+  op_pattern~ : String = "*",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 1000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "CorruptEtag",
+) -> FaultRule {
+  {
+    name,
+    op_pattern,
+    key_prefix,
+    probability,
+    fault: CorruptEtag(msg),
+    latency_us,
+    max_triggers,
+    triggered_count: 0,
+  }
+}
+
+///|
+pub fn FaultRule::lease_expired(
+  name~ : String = "lease-expired",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 5000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "LeaseExpired",
+) -> FaultRule {
+  {
+    name,
+    op_pattern: "PUT_IF_MATCH",
+    key_prefix,
+    probability,
+    fault: LeaseExpired(msg),
     latency_us,
     max_triggers,
     triggered_count: 0,
@@ -653,6 +700,48 @@ pub fn[S] ChaosStore::inject_pagination_fault(
 }
 
 ///|
+pub fn[S] ChaosStore::inject_corrupt_etag(
+  self : ChaosStore[S],
+  op_pattern~ : String = "*",
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 1000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "CorruptEtag",
+) -> Unit {
+  self.add_rule(
+    FaultRule::corrupt_etag(
+      op_pattern~,
+      key_prefix~,
+      probability~,
+      latency_us~,
+      max_triggers~,
+      msg~,
+    ),
+  )
+}
+
+///|
+pub fn[S] ChaosStore::inject_lease_expired(
+  self : ChaosStore[S],
+  key_prefix~ : String = "",
+  probability~ : Double = 1.0,
+  latency_us~ : Double = 5000.0,
+  max_triggers~ : Int = -1,
+  msg~ : String = "LeaseExpired",
+) -> Unit {
+  self.add_rule(
+    FaultRule::lease_expired(
+      key_prefix~,
+      probability~,
+      latency_us~,
+      max_triggers~,
+      msg~,
+    ),
+  )
+}
+
+///|
 fn[S] ChaosStore::record_trace(
   self : ChaosStore[S],
   op : ChaosOp,
@@ -713,7 +802,10 @@ fn[S] ChaosStore::evaluate_fault(
           self.last_http_status = 429
           self.last_retry_after_us = retry_after_ms.to_double() * 1000.0
         }
-        PreconditionFailed412(_) | CasRace(_) => self.last_http_status = 412
+        PreconditionFailed412(_)
+        | CasRace(_)
+        | CorruptEtag(_)
+        | LeaseExpired(_) => self.last_http_status = 412
         NotFound404(_) => self.last_http_status = 404
         ConnectionReset(_) | PaginationFault(_) => self.last_http_status = 500
         TruncatedRangeGet(_) => self.last_http_status = 206
@@ -765,7 +857,14 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, false, "ConnectionReset/Timeout: \{msg}")
       None
     }
-    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
+    Some(CorruptEtag(msg)) => {
+      self.record_trace(op, fault, false, "412 CorruptEtag: \{msg}")
+      None
+    }
+    Some(TruncatedRangeGet(_))
+    | Some(CasRace(_))
+    | Some(PaginationFault(_))
+    | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.get(key)
       let (succ, desc) = match res {
@@ -835,6 +934,10 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
       self.record_trace(op, fault, false, "ConnectionReset/Timeout: \{msg}")
       ()
     }
+    Some(CorruptEtag(msg)) => {
+      self.record_trace(op, fault, false, "412 CorruptEtag: \{msg}")
+      ()
+    }
     Some(LatencySpike(us)) => {
       self.virtual_time_us += self.base_latency_us
       self.inner.put(key, value)
@@ -845,7 +948,10 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
         "OK (\{value.length()}B) [spike +\{us}us]",
       )
     }
-    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
+    Some(TruncatedRangeGet(_))
+    | Some(CasRace(_))
+    | Some(PaginationFault(_))
+    | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       self.inner.put(key, value)
       self.record_trace(op, None, true, "OK (\{value.length()}B)")
@@ -874,6 +980,24 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn pu
         fault,
         false,
         "412 PreconditionFailed (CAS conflict): \{msg}",
+      )
+      false
+    }
+    Some(CorruptEtag(msg)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "412 CorruptEtag (mismatched ETag/header): \{msg}",
+      )
+      false
+    }
+    Some(LeaseExpired(msg)) => {
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "412 LeaseExpired (clock-skew before CAS): \{msg}",
       )
       false
     }
@@ -968,6 +1092,10 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, false, "ConnectionReset/Timeout: \{msg}")
       None
     }
+    Some(CorruptEtag(msg)) => {
+      self.record_trace(op, fault, false, "412 CorruptEtag: \{msg}")
+      None
+    }
     Some(TruncatedRangeGet(drop_bytes)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.get_range(key, offset, len)
@@ -1008,7 +1136,7 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn ge
       self.record_trace(op, fault, succ, "\{desc} [spike +\{us}us]")
       res
     }
-    Some(CasRace(_)) | Some(PaginationFault(_)) => {
+    Some(CasRace(_)) | Some(PaginationFault(_)) | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.get_range(key, offset, len)
       let (succ, desc) = match res {
@@ -1079,7 +1207,10 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn li
       )
       res
     }
-    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) => {
+    Some(TruncatedRangeGet(_))
+    | Some(CasRace(_))
+    | Some(CorruptEtag(_))
+    | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.list(prefix)
       self.record_trace(op, None, true, "count=\{res.length()}")
@@ -1132,7 +1263,11 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn de
       self.inner.delete(key)
       self.record_trace(op, fault, true, "OK [spike +\{us}us]")
     }
-    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
+    Some(TruncatedRangeGet(_))
+    | Some(CasRace(_))
+    | Some(PaginationFault(_))
+    | Some(CorruptEtag(_))
+    | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       self.inner.delete(key)
       self.record_trace(op, None, true, "OK")
@@ -1178,6 +1313,16 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn he
       self.record_trace(op, fault, false, "ConnectionReset/Timeout: \{msg}")
       None
     }
+    Some(CorruptEtag(msg)) => {
+      let bad_etag = "corrupt-etag:\{msg}"
+      self.record_trace(
+        op,
+        fault,
+        false,
+        "412 CorruptEtag (mismatched ETag=\"\{bad_etag}\")",
+      )
+      Some(bad_etag)
+    }
     Some(LatencySpike(us)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.head_version(key)
@@ -1188,7 +1333,10 @@ pub impl[S : @store.ObjectStore] @store.ObjectStore for ChaosStore[S] with fn he
       self.record_trace(op, fault, succ, "\{desc} [spike +\{us}us]")
       res
     }
-    Some(TruncatedRangeGet(_)) | Some(CasRace(_)) | Some(PaginationFault(_)) => {
+    Some(TruncatedRangeGet(_))
+    | Some(CasRace(_))
+    | Some(PaginationFault(_))
+    | Some(LeaseExpired(_)) => {
       self.virtual_time_us += self.base_latency_us
       let res = self.inner.head_version(key)
       let (succ, desc) = match res {

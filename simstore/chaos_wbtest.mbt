@@ -492,3 +492,74 @@ async test "DST Chaos: 429 Retry-After backoff, CasRace, and PaginationFault" {
   assert_eq(chaos.list("ns/"), [])
   assert_eq(chaos.retry_list("ns/", 3), ["ns/head"])
 }
+
+///|
+async test "DST Chaos: CorruptEtag returns mismatched ETag and fails CAS until recovered" {
+  let mem = @store.MemStore::new()
+  let chaos = ChaosStore::new(mem, 3031UL)
+  chaos.set_base_latency(100.0)
+  chaos.put("ns/manifest", b"m1")
+  let real_ver = chaos.head_version("ns/manifest")
+
+  // CorruptEtag on HEAD_VERSION returns mismatched ETag, causing CAS to fail
+  chaos.inject_corrupt_etag(
+    op_pattern="HEAD_VERSION",
+    key_prefix="ns/manifest",
+    max_triggers=1,
+    msg="bad-hdr",
+  )
+  let corrupt_ver = chaos.head_version("ns/manifest")
+  assert_eq(corrupt_ver, Some("corrupt-etag:bad-hdr"))
+  assert_eq(corrupt_ver != real_ver, true)
+  assert_eq(
+    chaos.last_fault(),
+    Some(InjectedFault::CorruptEtag("bad-hdr")),
+  )
+  assert_eq(chaos.put_if_match("ns/manifest", corrupt_ver, b"m2"), false)
+
+  // retry_cas recovers after 1 CorruptEtag on HEAD_VERSION
+  chaos.inject_corrupt_etag(
+    op_pattern="HEAD_VERSION",
+    key_prefix="ns/manifest",
+    max_triggers=1,
+    msg="stale-hdr",
+  )
+  assert_eq(chaos.retry_cas("ns/manifest", 3, fn(_) { b"m2" }), true)
+  assert_eq(chaos.get("ns/manifest"), Some(b"m2"))
+}
+
+///|
+async test "DST Chaos: LeaseExpired simulates clock-skew before CAS and recovers on retry" {
+  let mem = @store.MemStore::new()
+  let chaos = ChaosStore::new(mem, 3032UL)
+  chaos.set_base_latency(100.0)
+  chaos.put("ns/lease", b"v1")
+  let v1 = chaos.head_version("ns/lease")
+
+  // Inject LeaseExpired: blocks CAS with 412 and advances virtual clock
+  chaos.inject_lease_expired(
+    key_prefix="ns/lease",
+    latency_us=15000.0,
+    max_triggers=1,
+    msg="clock-skew-15ms",
+  )
+  let t0 = chaos.virtual_time_us()
+  let cas_fail = chaos.put_if_match("ns/lease", v1, b"v2")
+  assert_eq(cas_fail, false)
+  assert_eq(chaos.last_http_status(), 412)
+  assert_eq(
+    chaos.last_fault(),
+    Some(InjectedFault::LeaseExpired("clock-skew-15ms")),
+  )
+  assert_eq(chaos.virtual_time_us() - t0, 15000.0)
+  assert_eq(chaos.get("ns/lease"), Some(b"v1"))
+
+  // retry_cas recovers after LeaseExpired expires
+  chaos.inject_lease_expired(
+    key_prefix="ns/lease",
+    latency_us=5000.0,
+    max_triggers=1,
+  )
+  assert_eq(chaos.retry_cas("ns/lease", 3, fn(_) { b"v2" }), true)
+  assert_eq(chaos.get("ns/lease"), Some(b"v2"))
+}

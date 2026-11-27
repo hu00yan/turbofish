@@ -133,6 +133,9 @@ pub(all) struct SimConfig {
   throttle_503_probability : Double
   retry_after_base_us : Double
   max_retries : Int
+  // 双峰/相关长尾毛刺与 SlowDown 突发窗口建模（默认 0 / 1.0，不改变既有确定性）
+  burst_window_ops : Int
+  spike_multiplier : Double
 }
 
 ///|
@@ -167,6 +170,8 @@ pub fn SimConfig::aws_default(seed : UInt) -> SimConfig {
     throttle_503_probability: 0.0,
     retry_after_base_us: 100000.0,
     max_retries: 3,
+    burst_window_ops: 0,
+    spike_multiplier: 1.0,
   }
 }
 
@@ -278,6 +283,7 @@ pub struct SimStore {
   mut throttled_429 : Int
   mut throttled_503 : Int
   mut last_http_status : Int
+  mut burst_remaining_ops : Int
 }
 
 ///|
@@ -320,6 +326,7 @@ pub fn SimStore::new(cfg : SimConfig) -> SimStore {
     throttled_429: 0,
     throttled_503: 0,
     last_http_status: 200,
+    burst_remaining_ops: 0,
   }
 }
 
@@ -995,6 +1002,7 @@ pub fn SimStore::reset_cost(self : SimStore) -> Unit {
   self.throttled_429 = 0
   self.throttled_503 = 0
   self.last_http_status = 200
+  self.burst_remaining_ops = 0
 }
 
 ///|
@@ -1010,6 +1018,11 @@ pub fn SimStore::throttled_503(self : SimStore) -> Int {
 ///|
 pub fn SimStore::last_http_status(self : SimStore) -> Int {
   self.last_http_status
+}
+
+///|
+pub fn SimStore::burst_remaining_ops(self : SimStore) -> Int {
+  self.burst_remaining_ops
 }
 
 ///|

@@ -767,3 +767,85 @@ async test "SimStore list continuation-token pagination and 429/503 Retry-After"
   assert_eq(st.throttled_503() > 0, true)
   assert_eq(st.cost().retries > 0, true)
 }
+
+///|
+async test "billing presets: r2_default, s3_standard, tpu_storage_bill, tpu_write_bill" {
+  let r2 = BillRates::r2_default()
+  assert_eq(abs_f64(r2.storage_per_gb_month - 0.015) < 1.0e-12, true)
+  assert_eq(abs_f64(r2.put_per_1k - 0.0045) < 1.0e-12, true)
+  assert_eq(abs_f64(r2.list_per_1k - 0.0045) < 1.0e-12, true)
+  assert_eq(abs_f64(r2.get_per_1k - 0.00036) < 1.0e-12, true)
+  assert_eq(r2.egress_per_gb, 0.0)
+
+  let s3 = BillRates::s3_standard()
+  assert_eq(abs_f64(s3.storage_per_gb_month - 0.023) < 1.0e-12, true)
+  assert_eq(abs_f64(s3.put_per_1k - 0.005) < 1.0e-12, true)
+  assert_eq(abs_f64(s3.list_per_1k - 0.005) < 1.0e-12, true)
+  assert_eq(abs_f64(s3.get_per_1k - 0.0004) < 1.0e-12, true)
+  assert_eq(abs_f64(s3.egress_per_gb - 0.09) < 1.0e-12, true)
+
+  // Turbopuffer storage: $0.33/GB-mo indexed vs $0.165/GB-mo unindexed
+  assert_eq(abs_f64(tpu_storage_bill(10.0, 20.0) - (3.3 + 3.3)) < 1.0e-12, true)
+  assert_eq(tpu_storage_bill(0.0, 0.0), 0.0)
+
+  // Turbopuffer write: $2.00/GB, 50% off when batched
+  assert_eq(abs_f64(tpu_write_bill(5.0, false) - 10.0) < 1.0e-12, true)
+  assert_eq(abs_f64(tpu_write_bill(5.0, true) - 5.0) < 1.0e-12, true)
+  assert_eq(tpu_write_bill(0.0, true), 0.0)
+}
+
+///|
+async test "bimodal correlated tail-spike and SlowDown burst window" {
+  let base = SimConfig::aws_default(801U)
+  let no_burst_cfg : SimConfig = {
+    ..base,
+    nvme_capacity_bytes: 0,
+    spike_probability: 1.0,
+    spike_p50_us: 100000.0,
+    burst_window_ops: 0,
+    spike_multiplier: 1.0,
+  }
+  let burst_cfg : SimConfig = {
+    ..base,
+    nvme_capacity_bytes: 0,
+    spike_probability: 0.2,
+    spike_p50_us: 100000.0,
+    burst_window_ops: 4,
+    spike_multiplier: 3.0,
+    throttle_503_probability: 0.25,
+    retry_after_base_us: 20000.0,
+  }
+  let s1 = SimStore::new(burst_cfg)
+  let s2 = SimStore::new(burst_cfg)
+  for i in 0..<20 {
+    let _ = s1.get("missing/\{i}")
+    let _ = s2.get("missing/\{i}")
+  }
+  // Deterministic replay under burst window
+  assert_eq(s1.cost().total_latency_us, s2.cost().total_latency_us)
+  assert_eq(s1.cost().max_latency_us, s2.cost().max_latency_us)
+  assert_eq(s1.throttled_503(), s2.throttled_503())
+
+  // Triggered burst window sustains elevated latency across subsequent ops
+  let single_burst_cfg : SimConfig = {
+    ..base,
+    nvme_capacity_bytes: 0,
+    spike_probability: 1.0,
+    spike_p50_us: 100000.0,
+    burst_window_ops: 3,
+    spike_multiplier: 3.0,
+  }
+  let sb = SimStore::new(single_burst_cfg)
+  let snb = SimStore::new(no_burst_cfg)
+  let _ = sb.get("missing/0")
+  assert_eq(sb.burst_remaining_ops(), 2)
+  let _ = sb.get("missing/1")
+  assert_eq(sb.burst_remaining_ops(), 1)
+  let _ = sb.get("missing/2")
+  assert_eq(sb.burst_remaining_ops(), 0)
+
+  let _ = snb.get("missing/0")
+  let _ = snb.get("missing/1")
+  let _ = snb.get("missing/2")
+  assert_eq(sb.cost().total_latency_us > snb.cost().total_latency_us * 1.5, true)
+}

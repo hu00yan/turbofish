@@ -42,3 +42,40 @@ fn SimStore::charge_list(self : SimStore) -> Unit {
 fn SimStore::charge_delete(self : SimStore) -> Unit {
   self.bill_delete += self.cfg.rates.delete_per_1k / 1000.0
 }
+
+///|
+/// Cloudflare R2 默认费率：$0.015/GB-mo，Class A $4.50/1M ($0.0045/1k)，
+/// Class B $0.36/1M ($0.00036/1k)，零出口费（$0.00/GB）。
+pub fn BillRates::r2_default() -> BillRates {
+  BillRates::cloudflare_r2()
+}
+
+///|
+/// AWS S3 Standard 费率：$0.023/GB-mo，Class A $5.00/1M ($0.005/1k)，
+/// Class B $0.40/1M ($0.0004/1k)，出口费 $0.09/GB。
+pub fn BillRates::s3_standard() -> BillRates {
+  {
+    get_per_1k: 0.0004,
+    put_per_1k: 0.005,
+    list_per_1k: 0.005,
+    delete_per_1k: 0.0,
+    storage_per_gb_month: 0.023,
+    egress_per_gb: 0.09,
+  }
+}
+
+///|
+/// Turbopuffer 月度存储计费：indexed_gb × $0.33/GB-mo + unindexed_gb × $0.165/GB-mo。
+pub fn tpu_storage_bill(indexed_gb : Double, unindexed_gb : Double) -> Double {
+  let idx = if indexed_gb > 0.0 { indexed_gb } else { 0.0 }
+  let unidx = if unindexed_gb > 0.0 { unindexed_gb } else { 0.0 }
+  idx * 0.33 + unidx * 0.165
+}
+
+///|
+/// Turbopuffer 写入计费：$2.00/GB；开启 batch_discount 时享 50% 折扣（$1.00/GB）。
+pub fn tpu_write_bill(gb : Double, batch_discount : Bool) -> Double {
+  let size = if gb > 0.0 { gb } else { 0.0 }
+  let rate = if batch_discount { 1.0 } else { 2.0 }
+  size * rate
+}

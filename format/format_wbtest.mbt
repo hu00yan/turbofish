@@ -244,3 +244,46 @@ test "bad magic raises" {
     _ => ()
   }
 }
+
+///|
+fn concat_parts(parts : Array[Bytes]) -> Bytes {
+  let b = Buffer()
+  for p in parts {
+    b.write_bytes(p)
+  }
+  b.to_bytes()
+}
+
+///|
+test "encode_slab_parts matches encode_slab byte-for-byte" {
+  let components : Array[SlabComponentPayload] = [
+    SlabComponentPayload::new("id", b"\x01\x02\x03\x04\x05", 2),
+    SlabComponentPayload::new("text", b"hello slab zerocopy!", 2),
+    SlabComponentPayload::new("empty", b"", 0),
+    SlabComponentPayload::new("fts/postings", b"\xaa\xbb\xcc\xdd", 1),
+  ]
+  // index_at_end = false (Header+SLIX in parts[0], then component payloads)
+  let (expected_front, _) = encode_slab(components, index_at_end=false)
+  let parts_front = encode_slab_parts(components, index_at_end=false)
+  assert_eq(parts_front.length(), components.length() + 1)
+  assert_eq(parts_front[1], components[0].data)
+  assert_eq(parts_front[2], components[1].data)
+  assert_eq(parts_front[3], components[2].data)
+  assert_eq(parts_front[4], components[3].data)
+  assert_eq(concat_parts(parts_front), expected_front)
+
+  // index_at_end = true (Header in parts[0], component payloads, then SLIX+Trailer)
+  let (expected_end, _) = encode_slab(components, index_at_end=true)
+  let parts_end = encode_slab_parts(components, index_at_end=true)
+  assert_eq(parts_end.length(), components.length() + 2)
+  assert_eq(parts_end[1], components[0].data)
+  assert_eq(parts_end[4], components[3].data)
+  assert_eq(concat_parts(parts_end), expected_end)
+
+  // Empty components list
+  let empty_comps : Array[SlabComponentPayload] = []
+  let (empty_front, _) = encode_slab(empty_comps, index_at_end=false)
+  assert_eq(concat_parts(encode_slab_parts(empty_comps, index_at_end=false)), empty_front)
+  let (empty_end, _) = encode_slab(empty_comps, index_at_end=true)
+  assert_eq(concat_parts(encode_slab_parts(empty_comps, index_at_end=true)), empty_end)
+}

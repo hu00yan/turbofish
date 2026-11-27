@@ -273,8 +273,8 @@ pub fn build_segment_slab(
   let enc_flat = if cfg.normalize_vecs { pq_normalize(flat, dim) } else { flat }
   let components : Array[@format.SlabComponentPayload] = Array()
 
-  // 1. ID column
-  let bs_id = @format.encode_col(@format.ColU64(ids))
+  // 1. ID column (delta + CLZ4 compressed)
+  let bs_id = @format.encode_col_u64(ids, compress=true)
   components.push(@format.SlabComponentPayload::new("id", bs_id, n))
 
   // 2. Text column (CLZ4 compressed by default)
@@ -289,8 +289,8 @@ pub fn build_segment_slab(
   }
   components.push(@format.SlabComponentPayload::new("category", bs_cat, n))
 
-  // 4. TS column
-  let bs_ts = @format.encode_col(@format.ColI64(tss))
+  // 4. TS column (delta + CLZ4 compressed)
+  let bs_ts = @format.encode_col_i64(tss, compress=true)
   components.push(@format.SlabComponentPayload::new("ts", bs_ts, n))
 
   // 5. Public column
@@ -337,7 +337,7 @@ pub fn build_segment_slab(
     ),
   )
 
-  let bs_dlen = @format.encode_col(@format.ColU32(doc_len))
+  let bs_dlen = @format.encode_col(@format.ColU32(doc_len), compress=true)
   components.push(@format.SlabComponentPayload::new("fts/doc_len", bs_dlen, n))
 
   // 8. Optional block stats & blockmax

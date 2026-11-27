@@ -2408,10 +2408,120 @@ async fn lookup_doc_attrs(
 }
 
 ///|
+/// 递归提取底层 S3Client（支持 NvmeCache 包装）。
+fn unwrap_s3_client(store : AnyStore) -> @s3client.S3Client? {
+  match store {
+    S3Async(s) => Some(s)
+    NvmeCache(c) => unwrap_s3_client(c.inner_store())
+    _ => None
+  }
+}
+
+///|
+/// 从请求头解析 W3C `traceparent`，缺失或非法时生成新的根 TraceContext。
+fn extract_trace_context(headers : @http.Headers) -> @core.TraceContext {
+  match headers.get(@http.CaseInsensitiveString("traceparent")) {
+    Some(raw) =>
+      match @core.parse_traceparent(raw.trim().to_owned()) {
+        Some(ctx) => ctx
+        None => @core.new_trace_context()
+      }
+    None => @core.new_trace_context()
+  }
+}
+
+///|
+/// 当后端含 S3Async 时，为本次请求设置子 span 的 `traceparent`。
+fn propagate_traceparent(store : AnyStore, ctx : @core.TraceContext) -> Unit {
+  match unwrap_s3_client(store) {
+    Some(s) => s.set_traceparent(Some(@core.format_traceparent(@core.child_span(ctx))))
+    None => ()
+  }
+}
+
+///|
+/// 请求结束后清理 S3Client 上的 `traceparent`，避免串用到后续无跟踪请求。
+fn clear_traceparent(store : AnyStore) -> Unit {
+  match unwrap_s3_client(store) {
+    Some(s) => s.set_traceparent(None)
+    None => ()
+  }
+}
+
+///|
+/// 构造 `traceparent` 与 `Server-Timing` 响应头列表。
+fn build_trace_response_headers(
+  ctx : @core.TraceContext?,
+  spans : @core.SpanCollector,
+) -> Array[(String, String)] {
+  let out : Array[(String, String)] = []
+  match ctx {
+    Some(c) => out.push(("traceparent", @core.format_traceparent(c)))
+    None => ()
+  }
+  let st = spans.to_server_timing()
+  if st != "" {
+    out.push(("Server-Timing", st))
+  }
+  out
+}
+
+///|
+/// 递归追加存储层 Prometheus 指标（NvmeCache 命中/未命中/字节数，S3Async Class A/B 与重试计数）。
+fn append_store_metrics(b : StringBuilder, store : AnyStore) -> Unit {
+  match store {
+    NvmeCache(c) => {
+      let (hits, misses, evictions, current_bytes, entry_count) = c.stats()
+      b.write_string("# HELP turbofish_nvme_hits Total NVMe cache hits\n")
+      b.write_string("# TYPE turbofish_nvme_hits counter\n")
+      b.write_string("turbofish_nvme_hits \{hits}\n")
+      b.write_string("# HELP turbofish_nvme_misses Total NVMe cache misses\n")
+      b.write_string("# TYPE turbofish_nvme_misses counter\n")
+      b.write_string("turbofish_nvme_misses \{misses}\n")
+      b.write_string("# HELP turbofish_nvme_evictions Total NVMe cache evictions\n")
+      b.write_string("# TYPE turbofish_nvme_evictions counter\n")
+      b.write_string("turbofish_nvme_evictions \{evictions}\n")
+      b.write_string("# HELP turbofish_nvme_bytes Current NVMe cache bytes\n")
+      b.write_string("# TYPE turbofish_nvme_bytes gauge\n")
+      b.write_string("turbofish_nvme_bytes \{current_bytes}\n")
+      b.write_string("# HELP turbofish_nvme_entries Current NVMe cache entry count\n")
+      b.write_string("# TYPE turbofish_nvme_entries gauge\n")
+      b.write_string("turbofish_nvme_entries \{entry_count}\n")
+      append_store_metrics(b, c.inner_store())
+    }
+    S3Async(s) =>
+      b.write_string(s.get_metrics().metrics_prometheus("turbofish_s3"))
+    _ => ()
+  }
+}
+
+///|
+/// 构造 `GET /metrics` 的完整 Prometheus 文本响应。
+fn build_metrics_body(store : AnyStore) -> String {
+  let active_count = active_ns.length()
+  let b = StringBuilder()
+  b.write_string("# HELP spnd_requests_total Total HTTP requests\n")
+  b.write_string("# TYPE spnd_requests_total counter\n")
+  b.write_string("spnd_requests_total \{prom_requests_total.val}\n")
+  b.write_string("# HELP spnd_queries_total Total query requests\n")
+  b.write_string("# TYPE spnd_queries_total counter\n")
+  b.write_string("spnd_queries_total \{prom_queries_total.val}\n")
+  b.write_string("# HELP spnd_writes_total Total write requests\n")
+  b.write_string("# TYPE spnd_writes_total counter\n")
+  b.write_string("spnd_writes_total \{prom_writes_total.val}\n")
+  b.write_string("# HELP spnd_active_namespaces Active in-process namespaces\n")
+  b.write_string("# TYPE spnd_active_namespaces gauge\n")
+  b.write_string("spnd_active_namespaces \{active_count}\n")
+  append_store_metrics(b, store)
+  b.to_string()
+}
+
+///|
 async fn respond(
   conn : @http.ServerConnection,
   code : Int,
   body : String,
+  extra_headers~ : Array[(String, String)] = [],
 ) -> Unit {
   let headers : @http.Headers = Map([])
   headers.set(
@@ -2422,6 +2532,9 @@ async fn respond(
     @http.CaseInsensitiveString("content-type"),
     "application/json",
   )
+  for pair in extra_headers {
+    headers.set(@http.CaseInsensitiveString(pair.0), pair.1)
+  }
   let reason = match code {
     200 => "OK"
     204 => "No Content"
@@ -2871,9 +2984,15 @@ async fn handle_query(
   ns : String,
   body : String,
   conn : @http.ServerConnection,
+  trace_ctx~ : @core.TraceContext? = None,
 ) -> Unit raise {
-  let resp = execute_query_json(store, ns, body)
-  respond(conn, 200, resp)
+  let spans = @core.SpanCollector::new()
+  let t0 = @async.now()
+  let resp = execute_query_json(store, ns, body, spans=Some(spans))
+  let elapsed_ms = @async.now() - t0
+  spans.record_total(if elapsed_ms <= 0L { 100L } else { elapsed_ms * 1000L })
+  let extra_headers = build_trace_response_headers(trace_ctx, spans)
+  respond(conn, 200, resp, extra_headers~)
 }
 
 ///|
@@ -2881,6 +3000,7 @@ async fn execute_query_json(
   store : AnyStore,
   ns : String,
   body : String,
+  spans~ : @core.SpanCollector? = None,
 ) -> String raise {
   let j = @json.parse(body) catch {
     _ => raise @core.Corrupt("body is not valid JSON")
@@ -3080,13 +3200,24 @@ async fn execute_query_json(
     None => "eventual"
   }
   // 协调者节点作为权威内存拥有者：直接使用活跃的 NamespaceState 快照，消除 S3 元数据轮询与 GET
+  let t_head0 = @async.now()
   let state = get_or_load_ns_state(store, ns)
   if consistency != "eventual" {
     reconcile_head_with_metad(store, ns, state)
   }
   let n = state.get_query_ns(store, ns)
+  match spans {
+    Some(sc) => {
+      let head_ms = @async.now() - t_head0
+      if head_ms > 0L {
+        sc.record_head_check(head_ms * 1000L)
+      }
+    }
+    None => ()
+  }
   // 聚合 Count / Sum：与检索互斥
   if do_aggregation {
+    let t_agg0 = @async.now()
     let cnt = @query.count_docs(n, filter)
     let out : Map[String, Json] = Map([])
     out.set("count", Json::number(cnt.to_double()))
@@ -3102,6 +3233,15 @@ async fn execute_query_json(
       out.set("aggregations", Json::object(agg_map))
     }
     out.set("rows", Json::array([]))
+    match spans {
+      Some(sc) => {
+        let agg_ms = @async.now() - t_agg0
+        if agg_ms > 0L {
+          sc.record_simd_score(agg_ms * 1000L)
+        }
+      }
+      None => ()
+    }
     return Json::object(out).stringify()
   }
   let fetch_k = top_k + offset
@@ -3110,6 +3250,7 @@ async fn execute_query_json(
     w_bm25 is Some(_) ||
     w_vec is Some(_)
   let coord = get_coordinator(store)
+  let t_exec0 = @async.now()
   let results : Array[@query.QueryResult] = match (text, qv) {
     (Some(t), Some(v)) =>
       if has_hybrid_opts {
@@ -3137,6 +3278,15 @@ async fn execute_query_json(
     (Some(t), None) => coord.dispatch_bm25_query(ns, n, t, fetch_k, filter)
     (_, Some(v)) => coord.dispatch_vector_query(ns, n, v, fetch_k, nprobe, filter)
     (None, None) => raise @core.Corrupt("query needs text or vector")
+  }
+  match spans {
+    Some(sc) => {
+      let exec_ms = @async.now() - t_exec0
+      if exec_ms > 0L {
+        sc.record_simd_score(exec_ms * 1000L)
+      }
+    }
+    None => ()
   }
   // offset 分页：检索 top-(offset+top_k) 后切片
   let rows = if offset < results.length() {
@@ -3606,7 +3756,10 @@ async fn handle_write(
   ns : String,
   body : String,
   conn : @http.ServerConnection,
+  trace_ctx~ : @core.TraceContext? = None,
 ) -> Unit raise {
+  let spans = @core.SpanCollector::new()
+  let t0 = @async.now()
   let w = parse_write(body)
   // distance_metric 意图：已存在 namespace 校验一致（不可改），新 namespace 记录
   match w.metric {
@@ -3626,7 +3779,10 @@ async fn handle_write(
     let out : Map[String, Json] = Map([])
     out.set("ingested", Json::number(0.0))
     out.set("head", Json::string(""))
-    respond(conn, 200, Json::object(out).stringify())
+    let elapsed_ms = @async.now() - t0
+    spans.record_total(if elapsed_ms <= 0L { 100L } else { elapsed_ms * 1000L })
+    let extra_headers = build_trace_response_headers(trace_ctx, spans)
+    respond(conn, 200, Json::object(out).stringify(), extra_headers~)
     return
   }
   // 记录新 namespace 的 tokenizer 意图（首次 write 时生效）
@@ -3637,21 +3793,24 @@ async fn handle_write(
   // 写路径：交给每 namespace 组提交（strict 等刷盘后返回 head / lazy 立即 200 /
   // 反压返回 429）。所有 rows+deletes 在同一 flush 里合并成一次 ingest_l0_slab。
   let outcome = submit_batch(store, ns, w.docs, w.deletes, !w.durability_lazy)
+  let elapsed_ms = @async.now() - t0
+  spans.record_total(if elapsed_ms <= 0L { 100L } else { elapsed_ms * 1000L })
+  let extra_headers = build_trace_response_headers(trace_ctx, spans)
   match outcome {
     WriteOutcome::Backpressured =>
-      respond(conn, 429, "{\"error\":\"backpressure\"}")
+      respond(conn, 429, "{\"error\":\"backpressure\"}", extra_headers~)
     WriteOutcome::AckedLazy(n) => {
       let out : Map[String, Json] = Map([])
       out.set("ingested", Json::number(n.to_double()))
       out.set("head", Json::string(""))
       out.set("durability", Json::string("lazy"))
-      respond(conn, 200, Json::object(out).stringify())
+      respond(conn, 200, Json::object(out).stringify(), extra_headers~)
     }
     WriteOutcome::Committed(n, head) => {
       let out : Map[String, Json] = Map([])
       out.set("ingested", Json::number(n.to_double()))
       out.set("head", Json::string(head))
-      respond(conn, 200, Json::object(out).stringify())
+      respond(conn, 200, Json::object(out).stringify(), extra_headers~)
     }
   }
 }
@@ -4212,20 +4371,7 @@ async fn dispatch(
 
   // GET /metrics：Prometheus 端点，豁免鉴权
   if path == "/metrics" && req.meth is Get {
-    let active_count = active_ns.length()
-    let body = "# HELP spnd_requests_total Total HTTP requests\n" +
-      "# TYPE spnd_requests_total counter\n" +
-      "spnd_requests_total \{prom_requests_total.val}\n" +
-      "# HELP spnd_queries_total Total query requests\n" +
-      "# TYPE spnd_queries_total counter\n" +
-      "spnd_queries_total \{prom_queries_total.val}\n" +
-      "# HELP spnd_writes_total Total write requests\n" +
-      "# TYPE spnd_writes_total counter\n" +
-      "spnd_writes_total \{prom_writes_total.val}\n" +
-      "# HELP spnd_active_namespaces Active in-process namespaces\n" +
-      "# TYPE spnd_active_namespaces gauge\n" +
-      "spnd_active_namespaces \{active_count}\n"
-    respond_text(conn, 200, body)
+    respond_text(conn, 200, build_metrics_body(store))
     return
   }
 
@@ -4322,32 +4468,44 @@ async fn dispatch(
           let body = (reader.read_all()).text() catch {
             _ => ""
           }
-          handle_write(store, ns, body, conn) catch {
+          let trace_ctx = extract_trace_context(req.headers)
+          propagate_traceparent(store, trace_ctx)
+          handle_write(store, ns, body, conn, trace_ctx=Some(trace_ctx)) catch {
             e => {
+              clear_traceparent(store)
               let status = http_error_status(e)
+              let extra_headers = [
+                ("traceparent", @core.format_traceparent(trace_ctx)),
+              ]
               if status == 503 {
                 respond(
                   conn,
                   503,
                   "{\"error\":\"service unavailable (upstream transient error)\"}",
+                  extra_headers~,
                 )
               } else {
                 respond(
                   conn,
                   status,
                   "{\"error\":\"write failed (see server log)\"}",
+                  extra_headers~,
                 )
               }
             }
           }
+          clear_traceparent(store)
         }
         ("query", Post) => {
           prom_queries_total.val += 1
           let body = (reader.read_all()).text() catch {
             _ => ""
           }
-          handle_query(store, ns, body, conn) catch {
+          let trace_ctx = extract_trace_context(req.headers)
+          propagate_traceparent(store, trace_ctx)
+          handle_query(store, ns, body, conn, trace_ctx=Some(trace_ctx)) catch {
             e => {
+              clear_traceparent(store)
               let msg = match e {
                 @core.Corrupt(s) => "Corrupt(\{s})"
                 @core.NotFound(s) => "NotFound(\{s})"
@@ -4357,18 +4515,28 @@ async fn dispatch(
                 _ => "\{e}"
               }
               let status = http_error_status(e)
+              let extra_headers = [
+                ("traceparent", @core.format_traceparent(trace_ctx)),
+              ]
               println("[serve query error] \{msg}")
               if status == 503 {
                 respond(
                   conn,
                   503,
                   "{\"error\":\"service unavailable: \{msg}\"}",
+                  extra_headers~,
                 )
               } else {
-                respond(conn, status, "{\"error\":\"query failed: \{msg}\"}")
+                respond(
+                  conn,
+                  status,
+                  "{\"error\":\"query failed: \{msg}\"}",
+                  extra_headers~,
+                )
               }
             }
           }
+          clear_traceparent(store)
         }
         ("health", Get) =>
           handle_health(store, ns, conn) catch {

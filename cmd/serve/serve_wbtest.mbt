@@ -1656,3 +1656,82 @@ test "cmd/serve: http_error_status maps transient upstream errors to 503 and oth
   assert_eq(http_error_status(@core.NotFound("missing ns")), 400)
   assert_eq(http_error_status(@core.CommitConflict("cas conflict")), 400)
 }
+
+///|
+test "cmd/serve: extract_trace_context and build_trace_response_headers" {
+  let valid_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let headers : @http.Headers = Map([])
+  headers.set(@http.CaseInsensitiveString("traceparent"), valid_tp)
+  let ctx = extract_trace_context(headers)
+  assert_eq(@core.format_traceparent(ctx), valid_tp)
+
+  // Malformed or missing header generates a valid fresh root TraceContext
+  let empty_headers : @http.Headers = Map([])
+  let fresh = extract_trace_context(empty_headers)
+  assert_true(@core.parse_traceparent(@core.format_traceparent(fresh)) is Some(_))
+
+  let bad_headers : @http.Headers = Map([])
+  bad_headers.set(@http.CaseInsensitiveString("traceparent"), "invalid-tp")
+  let fallback = extract_trace_context(bad_headers)
+  assert_true(@core.parse_traceparent(@core.format_traceparent(fallback)) is Some(_))
+
+  let spans = @core.SpanCollector::new()
+  spans.record_head_check(1200L)
+  spans.record_simd_score(3400L)
+  spans.record_total(5600L)
+  let resp_headers = build_trace_response_headers(Some(ctx), spans)
+  assert_eq(resp_headers.length(), 2)
+  assert_eq(resp_headers[0].0, "traceparent")
+  assert_eq(resp_headers[0].1, valid_tp)
+  assert_eq(resp_headers[1].0, "Server-Timing")
+  assert_eq(resp_headers[1].1, "head;dur=1.2, cpu;dur=3.4, total;dur=5.6")
+}
+
+///|
+test "cmd/serve: propagate_traceparent and clear_traceparent on S3Async and NvmeCache(S3Async)" {
+  let s3 = @s3client.S3Client::new(
+    "http://127.0.0.1:9999",
+    "test-bucket",
+    "us-east-1",
+    "ak",
+    "sk",
+  )
+  let cached : AnyStore = NvmeCache(
+    @store.NvmeBlockCache::new(S3Async(s3), "/tmp/spnd-test-nvme-tp", 1),
+  )
+  let parent_tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+  let ctx = @core.parse_traceparent(parent_tp).unwrap()
+
+  propagate_traceparent(cached, ctx)
+  let child_tp = s3.get_traceparent().unwrap()
+  let child_ctx = @core.parse_traceparent(child_tp).unwrap()
+  assert_eq(child_ctx.trace_id, ctx.trace_id)
+  assert_true(child_ctx.span_id != ctx.span_id)
+  assert_eq(child_ctx.sampled, true)
+
+  clear_traceparent(cached)
+  assert_true(s3.get_traceparent() is None)
+}
+
+///|
+test "cmd/serve: build_metrics_body includes S3Metrics and NvmeBlockCache stats" {
+  let s3 = @s3client.S3Client::new(
+    "http://127.0.0.1:9999",
+    "test-bucket",
+    "us-east-1",
+    "ak",
+    "sk",
+  )
+  let cached : AnyStore = NvmeCache(
+    @store.NvmeBlockCache::new(S3Async(s3), "/tmp/spnd-test-nvme-metrics", 1),
+  )
+  let prom = build_metrics_body(cached)
+  assert_true(prom.contains("spnd_requests_total "))
+  assert_true(prom.contains("turbofish_nvme_hits 0"))
+  assert_true(prom.contains("turbofish_nvme_misses 0"))
+  assert_true(prom.contains("turbofish_nvme_bytes 0"))
+  assert_true(prom.contains("turbofish_s3_class_a_puts 0"))
+  assert_true(prom.contains("turbofish_s3_class_b_gets 0"))
+  assert_true(prom.contains("turbofish_s3_retries_429 0"))
+  assert_true(prom.contains("turbofish_s3_retries_503 0"))
+}

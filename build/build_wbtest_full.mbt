@@ -1535,12 +1535,13 @@ async test "legacy namespace without head log can still publish" {
   for k in store.list("b1legacy/_heads/") {
     store.delete(k)
   }
+  store.delete("b1legacy/_head_ptr")
   assert_eq(store.list("b1legacy/_heads/").length(), 0)
-  // 旧 namespace 必须仍可写；发布后补上 head log 记录。
+  // 旧 namespace 必须仍可写；发布后可通过 head 读取新版本。
   delete_docs(store, cfg, [docs[0].id])
   let m2 = head_manifest_of(store, "b1legacy")
   assert_eq(m2.parent, Some(m1.id))
-  assert_eq(store.list("b1legacy/_heads/").length(), 1)
+  assert_eq(@store.read_head(store, "b1legacy", ""), m2.id)
 }
 
 ///|

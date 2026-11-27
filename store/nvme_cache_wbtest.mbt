@@ -166,3 +166,52 @@ async test "nvme_cache: get_range_many partial hit only forwards misses and merg
   assert_eq(res2, [Some(b"0123"), Some(b"4567"), Some(b"IJKL"), Some(b"ABCD")])
   assert_eq(mem.cost().ranged_gets, 5)
 }
+
+///|
+async test "nvme_cache: get_many deduplicates misses, handles empty payload, and put_many invalidates in one pass" {
+  let mem = MemStore::new()
+  let cache = NvmeBlockCache::new(mem, nvme_temp_dir("batch_put_get"), 16)
+  mem.put("ns/a", b"alpha")
+  mem.put("ns/b", b"beta")
+  mem.put("ns/empty", b"")
+  mem.put("ns/_head_ptr", b"head-1")
+
+  // Pre-warm ns/a (full + range) and ns/b (full)
+  assert_eq(cache.get("ns/a"), Some(b"alpha"))
+  assert_eq(cache.get_range("ns/a", 0, 2), Some(b"al"))
+  assert_eq(mem.cost().gets, 1)
+
+  // get_many with 1 hit (ns/a), 2 duplicate misses (ns/b, ns/b), 1 empty payload, 1 missing, 1 mutable head
+  let got = cache.get_many([
+    "ns/a",
+    "ns/b",
+    "ns/b",
+    "ns/empty",
+    "ns/missing",
+    "ns/_head_ptr",
+  ])
+  assert_eq(got, [
+    Some(b"alpha"),
+    Some(b"beta"),
+    Some(b"beta"),
+    Some(b""),
+    None,
+    Some(b"head-1"),
+  ])
+  // Deduplicated misses: ns/b (1) + ns/empty (1) + ns/missing (1) + ns/_head_ptr (1) = 4 inner gets
+  assert_eq(mem.cost().gets, 5)
+
+  // Repeat non-mutable keys: all hit NVMe cache (including empty payload!) -> 0 new inner gets
+  let got2 = cache.get_many(["ns/a", "ns/b", "ns/empty"])
+  assert_eq(got2, [Some(b"alpha"), Some(b"beta"), Some(b"")])
+  assert_eq(mem.cost().gets, 5)
+
+  // put_many invalidates ns/a (both full & range) in one pass while keeping ns/b cached
+  cache.put_many([("ns/a", b"alpha-v2"), ("ns/c", b"gamma")])
+  assert_eq(cache.get("ns/b"), Some(b"beta"))
+  assert_eq(mem.cost().gets, 5)
+  assert_eq(cache.get("ns/a"), Some(b"alpha-v2"))
+  assert_eq(cache.get_range("ns/a", 0, 5), Some(b"alpha"))
+  assert_eq(mem.cost().gets, 6)
+  assert_eq(mem.cost().ranged_gets, 2)
+}

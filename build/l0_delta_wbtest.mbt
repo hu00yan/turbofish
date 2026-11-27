@@ -766,3 +766,68 @@ async test "l0 slab: tiered compaction preserves L1, merges L0, updates routing_
   assert_eq(mem.list("l0tier/_heads/").length(), 0)
   assert_eq(@store.read_head(mem, "l0tier", ""), mid2)
 }
+
+///|
+test "kmeans: batched SIMD train_centroids parity (cosine and euclidean, dim=17)" {
+  let dim = 17
+  let k = 4
+  let docs : Array[@core.Doc] = []
+  let rng = @core.Rng::new(1337U)
+  // 4 well-separated clusters across 64 docs; dim=17 exercises both SIMD lanes and tail
+  for c in 0..<k {
+    for i in 0..<16 {
+      let vec : Array[Float] = Array::make(dim, 0.0F)
+      for f in 0..<dim {
+        let base = if f == c * 4 { 10.0 } else { 0.0 }
+        vec[f] = Float::from_double(base + rng.next_range(-0.1, 0.1))
+      }
+      docs.push({
+        id: (c * 16 + i + 1).to_uint64(),
+        text: "cluster \{c}",
+        vector: vec,
+        category: "c\{c}",
+        ts: 100L,
+        public: true,
+      })
+    }
+  }
+  // Cosine mode: normalized centroids, each doc closest to its own cluster centroid
+  let cos_c = train_centroids(docs, k, 10, false)
+  assert_eq(cos_c.dim, dim)
+  assert_eq(cos_c.data.length(), k * dim)
+  for c in 0..<k {
+    let norm = @core.norm_f32(cos_c.data, c * dim, dim)
+    assert_eq((norm - 1.0).abs() < 1.0e-5, true)
+  }
+  // Verify each of the 4 distinct cluster centers is recovered (1-to-1)
+  let mut matched_clusters = 0
+  for c in 0..<k {
+    for m in 0..<k {
+      if cos_c.data[m * dim + c * 4].to_double() > 0.9 {
+        matched_clusters += 1
+        break
+      }
+    }
+  }
+  assert_eq(matched_clusters, k)
+
+  // Euclidean mode: unnormalized means near 10.0 on the cluster coordinate
+  let euc_c = train_centroids(docs, k, 10, true)
+  assert_eq(euc_c.dim, dim)
+  assert_eq(euc_c.data.length(), k * dim)
+  let mut euc_matched = 0
+  for c in 0..<k {
+    for m in 0..<k {
+      let v = euc_c.data[m * dim + c * 4].to_double()
+      if (v - 10.0).abs() < 0.2 {
+        euc_matched += 1
+        break
+      }
+    }
+  }
+  assert_eq(euc_matched, k)
+
+  // Edge cases
+  assert_eq(train_centroids([], 4, 5, false).data.length(), 0)
+  assert_eq(train_centroids(docs, 0, 5, false).data.length(), 0)
+}

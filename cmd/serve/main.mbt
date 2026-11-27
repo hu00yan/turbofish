@@ -42,6 +42,45 @@ fn err_msg(e : @core.SpndError) -> String {
 }
 
 ///|
+/// 将瞬时上游/S3 故障（503/429/RateLimit/Timeout/Truncated/ConnectionReset/IoError）
+/// 映射为 HTTP 503 Service Unavailable，其余客户端/业务错误保持 400 Bad Request。
+fn http_error_status(e : Error) -> Int {
+  match e {
+    @core.Truncated(_) => 503
+    @core.Corrupt(_)
+    | @core.NotFound(_)
+    | @core.BadMagic(_)
+    | @core.CommitConflict(_) => 400
+    @s3client.S3ClientError::HttpStatus(status, _) =>
+      if status == 503 ||
+        status == 429 ||
+        status == 500 ||
+        status == 502 ||
+        status == 504 {
+        503
+      } else {
+        400
+      }
+    @s3client.S3ClientError::MalformedResponse(_) => 503
+    _ => {
+      let s = "\{e}"
+      if s.contains("503") ||
+        s.contains("429") ||
+        s.contains("RateLimit") ||
+        s.contains("SlowDown") ||
+        s.contains("TooManyRequests") ||
+        s.contains("Timeout") ||
+        s.contains("ConnectionReset") ||
+        s.contains("IoError") {
+        503
+      } else {
+        400
+      }
+    }
+  }
+}
+
+///|
 /// create 意图（首个 write 前记录 tokenizer / distance_metric；namespace 一旦落盘以 meta 为准）。
 let created_tokenizers : Map[String, @core.Tokenizer] = Map([])
 
@@ -284,6 +323,172 @@ async fn fs_read_range_path(
 }
 
 ///|
+/// 判断一次操作是否遭遇了可重试的瞬时故障（ChaosStore 注入 503/429/ConnectionReset/
+/// PaginationFault 时会将 last_http_status 置为 503/429/500；真实 None = 404 时为 200）。
+/// 递归解包 NvmeCache。
+fn is_transient_status(store : AnyStore) -> Bool {
+  match store {
+    Chaos(s) => {
+      let st = s.last_http_status()
+      st == 503 || st == 429 || st == 500
+    }
+    NvmeCache(c) => is_transient_status(c.inner_store())
+    _ => false
+  }
+}
+
+///|
+/// 判断 get_range 是否遭遇了 TruncatedRangeGet（ChaosStore 注入截断响应，status=206）。
+fn is_transient_truncated(store : AnyStore) -> Bool {
+  match store {
+    Chaos(s) => s.last_fault() is Some(@simstore.TruncatedRangeGet(_))
+    NvmeCache(c) => is_transient_truncated(c.inner_store())
+    _ => false
+  }
+}
+
+///|
+/// 判断抛出的 Error 是否属于可重试的瞬时后端故障（503/429/RateLimit/ConnectionReset/
+/// Truncated/IoError/Timeout 等）；412 CommitConflict / 404 NotFound / Corrupt 不重试。
+fn is_transient_error(e : Error) -> Bool {
+  match e {
+    @core.Truncated(_) => true
+    @core.CommitConflict(_)
+    | @core.NotFound(_)
+    | @core.BadMagic(_)
+    | @core.Corrupt(_) => false
+    @s3client.S3ClientError::HttpStatus(status, _) =>
+      status == 503 ||
+      status == 429 ||
+      status == 500 ||
+      status == 502 ||
+      status == 504
+    @s3client.S3ClientError::MalformedResponse(_) => true
+    _ => {
+      let s = "\{e}"
+      s.contains("503") ||
+      s.contains("429") ||
+      s.contains("RateLimit") ||
+      s.contains("SlowDown") ||
+      s.contains("TooManyRequests") ||
+      s.contains("ConnectionReset") ||
+      s.contains("TruncatedRangeGet") ||
+      s.contains("Truncated") ||
+      s.contains("IoError") ||
+      s.contains("Timeout")
+    }
+  }
+}
+
+///|
+fn is_chaos_backed(store : AnyStore) -> Bool {
+  match store {
+    Chaos(_) => true
+    NvmeCache(c) => is_chaos_backed(c.inner_store())
+    _ => false
+  }
+}
+
+///|
+fn concat_parts(parts : Array[Bytes]) -> Bytes {
+  let buf = Buffer()
+  for p in parts {
+    buf.write_bytes(p)
+  }
+  buf.to_bytes()
+}
+
+///|
+/// 有界指数退避：第 attempt 次重试（1-indexed）时等待 base*2^(attempt-1) ms，
+/// 上限 1000ms。用于 AnyStore 层的瞬时故障重试。
+async fn anystore_backoff(attempt : Int) -> Unit {
+  let base = 20
+  let mut delay = base
+  let mut i = 1
+  while i < attempt {
+    delay = delay * 2
+    i += 1
+  }
+  if delay > 1000 {
+    delay = 1000
+  }
+  @async.sleep(delay)
+}
+
+///|
+async fn raw_get_with_retry(store : AnyStore, key : String) -> Bytes? {
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Bytes?, Error] = try {
+      Ok(raw_get(store, key))
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(Some(bs)) => return Some(bs)
+      Ok(None) =>
+        if attempt < max_attempts && is_transient_status(store) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          return None
+        }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  None
+}
+
+///|
+async fn raw_get_range_with_retry(
+  store : AnyStore,
+  key : String,
+  offset : Int,
+  len : Int,
+) -> Bytes? {
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Bytes?, Error] = try {
+      Ok(raw_get_range(store, key, offset, len))
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(Some(bs)) =>
+        if attempt < max_attempts && is_transient_truncated(store) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          return Some(bs)
+        }
+      Ok(None) =>
+        if attempt < max_attempts && is_transient_status(store) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          return None
+        }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  None
+}
+
+///|
 async fn raw_get(store : AnyStore, key : String) -> Bytes? {
   match store {
     FS(s) =>
@@ -341,29 +546,57 @@ async fn raw_head_version(store : AnyStore, key : String) -> String? {
 }
 
 ///|
-/// 批量读取内部存储（S3 走连接池并发 multi，FS/Sim/Chaos 走默认批量接口）。
+/// 批量读取内部存储（S3 走连接池并发 multi，Chaos 逐项带重试读取，其余走默认批量接口并带瞬时错误重试）。
 async fn raw_get_many(store : AnyStore, keys : Array[String]) -> Array[Bytes?] {
-  match store {
-    FS(s) => @store.ObjectStore::get_many(s, keys)
-    S3Async(s) => {
-      // S3Client 的批量读走连接槽位池并发（ObjectStore impl 在 s3client 包内
-      // 私有，这里显式并发调用公开方法，语义与 get_many 一致）。
-      let jobs : Array[async () -> Bytes?] = Array(capacity=keys.length())
-      for k in keys {
-        let key = k
-        jobs.push(async fn () { @s3client.S3Client::get(s, key) })
-      }
-      @async.all(jobs)
+  if is_chaos_backed(store) {
+    let out : Array[Bytes?] = Array(capacity=keys.length())
+    for k in keys {
+      out.push(raw_get_with_retry(store, k))
     }
-    Sim(s) => @store.ObjectStore::get_many(s, keys)
-    Chaos(s) => @store.ObjectStore::get_many(s, keys)
-    NvmeCache(c) => @store.ObjectStore::get_many(c, keys)
+    return out
   }
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Array[Bytes?], Error] = try {
+      Ok(
+        match store {
+          FS(s) => @store.ObjectStore::get_many(s, keys)
+          S3Async(s) => {
+            // S3Client 的批量读走连接槽位池并发（ObjectStore impl 在 s3client 包内
+            // 私有，这里显式并发调用公开方法，语义与 get_many 一致）。
+            let jobs : Array[async () -> Bytes?] = Array(capacity=keys.length())
+            for k in keys {
+              let key = k
+              jobs.push(async fn () { @s3client.S3Client::get(s, key) })
+            }
+            @async.all(jobs)
+          }
+          Sim(s) => @store.ObjectStore::get_many(s, keys)
+          Chaos(s) => @store.ObjectStore::get_many(s, keys)
+          NvmeCache(c) => @store.ObjectStore::get_many(c, keys)
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(v) => return v
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  []
 }
 
 ///|
 /// 批量范围读内部存储：S3 走 S3Client::get_range_many 并发槽位池，
-/// FS 在 uring 启用时走 UringEngine::read_ranges_batch，其余走 ObjectStore::get_range_many。
+/// FS 在 uring 启用时走 UringEngine::read_ranges_batch，Chaos 逐项带重试，其余走 ObjectStore::get_range_many。
 async fn raw_get_range_many(
   store : AnyStore,
   ranges : Array[(String, Int, Int)],
@@ -371,44 +604,72 @@ async fn raw_get_range_many(
   if ranges.is_empty() {
     return []
   }
-  match store {
-    FS(s) =>
-      match fs_io_engine.val {
-        Some(eng) => {
-          let n = ranges.length()
-          let out : Array[Bytes?] = Array::make(n, None)
-          let uring_reqs : Array[(String, Int, Int)] = []
-          let uring_idx : Array[Int] = []
-          for i in 0..<n {
-            let (key, offset, len) = ranges[i]
-            let path_res : Result[String, Error] = try {
-              Ok(s.file_path(key))
-            } catch {
-              e => Err(e)
-            }
-            match path_res {
-              Ok(path) => {
-                uring_reqs.push((path, offset, len))
-                uring_idx.push(i)
-              }
-              Err(_) => out[i] = s.get_range(key, offset, len)
-            }
-          }
-          if !uring_reqs.is_empty() {
-            let batch_out = eng.read_ranges_batch(uring_reqs)
-            for j in 0..<uring_idx.length() {
-              out[uring_idx[j]] = batch_out[j]
-            }
-          }
-          out
-        }
-        None => @store.ObjectStore::get_range_many(s, ranges)
-      }
-    S3Async(s) => @s3client.S3Client::get_range_many(s, ranges)
-    Sim(s) => @store.ObjectStore::get_range_many(s, ranges)
-    Chaos(s) => @store.ObjectStore::get_range_many(s, ranges)
-    NvmeCache(c) => @store.ObjectStore::get_range_many(c, ranges)
+  if is_chaos_backed(store) {
+    let out : Array[Bytes?] = Array(capacity=ranges.length())
+    for r in ranges {
+      out.push(raw_get_range_with_retry(store, r.0, r.1, r.2))
+    }
+    return out
   }
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Array[Bytes?], Error] = try {
+      Ok(
+        match store {
+          FS(s) =>
+            match fs_io_engine.val {
+              Some(eng) => {
+                let n = ranges.length()
+                let out : Array[Bytes?] = Array::make(n, None)
+                let uring_reqs : Array[(String, Int, Int)] = []
+                let uring_idx : Array[Int] = []
+                for i in 0..<n {
+                  let (key, offset, len) = ranges[i]
+                  let path_res : Result[String, Error] = try {
+                    Ok(s.file_path(key))
+                  } catch {
+                    e => Err(e)
+                  }
+                  match path_res {
+                    Ok(path) => {
+                      uring_reqs.push((path, offset, len))
+                      uring_idx.push(i)
+                    }
+                    Err(_) => out[i] = s.get_range(key, offset, len)
+                  }
+                }
+                if !uring_reqs.is_empty() {
+                  let batch_out = eng.read_ranges_batch(uring_reqs)
+                  for j in 0..<uring_idx.length() {
+                    out[uring_idx[j]] = batch_out[j]
+                  }
+                }
+                out
+              }
+              None => @store.ObjectStore::get_range_many(s, ranges)
+            }
+          S3Async(s) => @s3client.S3Client::get_range_many(s, ranges)
+          Sim(s) => @store.ObjectStore::get_range_many(s, ranges)
+          Chaos(s) => @store.ObjectStore::get_range_many(s, ranges)
+          NvmeCache(c) => @store.ObjectStore::get_range_many(c, ranges)
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(v) => return v
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  []
 }
 
 ///|
@@ -523,11 +784,13 @@ async fn slab_embedded_meta(store : AnyStore, key : String) -> Bytes? {
 }
 
 ///|
+/// AnyStore get 实现：先查 metad 缓存，未命中则向底层存储发起最多 4 次有界指数退避重试
+/// （包括瞬时 503/429/ConnectionReset/Truncated/IoError）。
 pub impl @store.ObjectStore for AnyStore with get(self, key) {
   let cached = meta_get(key)
-  let bs = match cached {
+  let bs : Bytes? = match cached {
     Some(bs) => Some(bs)
-    None => raw_get(self, key)
+    None => raw_get_with_retry(self, key)
   }
   match bs {
     Some(bs) => {
@@ -602,28 +865,83 @@ pub impl @store.ObjectStore for AnyStore with get_many(self, keys) {
 }
 
 ///|
+/// put 实现：有界指数退避重试（最多 4 次）。ChaosStore 注入 503/429/ConnectionReset
+/// 时会静默丢弃写入而不报错，通过 is_transient_status 检测；S3/FS 抛出的瞬时错误也重试。
 pub impl @store.ObjectStore for AnyStore with put(self, key, bs) {
-  match self {
-    FS(s) => s.put(key, bs)
-    S3Async(s) => @s3client.S3Client::put(s, key, bs)
-    Sim(s) => s.put(key, bs)
-    Chaos(s) => s.put(key, bs)
-    NvmeCache(c) => @store.ObjectStore::put(c, key, bs)
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Unit, Error] = try {
+      Ok(
+        match self {
+          FS(s) => s.put(key, bs)
+          S3Async(s) => @s3client.S3Client::put(s, key, bs)
+          Sim(s) => s.put(key, bs)
+          Chaos(s) => s.put(key, bs)
+          NvmeCache(c) => @store.ObjectStore::put(c, key, bs)
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(_) =>
+        if attempt < max_attempts && is_transient_status(self) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          break
+        }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
   }
   meta_put(key, bs)
 }
 
 ///|
+/// put_many 实现：有界指数退避重试（最多 4 次）。Chaos 后端逐项重试避免批量掩盖状态。
 pub impl @store.ObjectStore for AnyStore with put_many(self, items) {
   if items.is_empty() {
     return
   }
-  match self {
-    FS(s) => @store.ObjectStore::put_many(s, items)
-    S3Async(s) => @s3client.S3Client::put_many(s, items)
-    Sim(s) => @store.ObjectStore::put_many(s, items)
-    Chaos(s) => @store.ObjectStore::put_many(s, items)
-    NvmeCache(c) => @store.ObjectStore::put_many(c, items)
+  if is_chaos_backed(self) {
+    for kv in items {
+      AnyStore::put(self, kv.0, kv.1)
+    }
+    return
+  }
+  let max_attempts = 4
+  let mut attempt = 1
+  while attempt <= max_attempts {
+    let res : Result[Unit, Error] = try {
+      Ok(
+        match self {
+          FS(s) => @store.ObjectStore::put_many(s, items)
+          S3Async(s) => @s3client.S3Client::put_many(s, items)
+          Sim(s) => @store.ObjectStore::put_many(s, items)
+          Chaos(s) => @store.ObjectStore::put_many(s, items)
+          NvmeCache(c) => @store.ObjectStore::put_many(c, items)
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(_) => break
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
   }
   for kv in items {
     meta_put(kv.0, kv.1)
@@ -631,18 +949,51 @@ pub impl @store.ObjectStore for AnyStore with put_many(self, items) {
 }
 
 ///|
+/// put_if_match 实现：仅对瞬时 503/429/ConnectionReset 重试（最多 4 次）；
+/// 412 CommitConflict 是正常 CAS 语义，不重试（直接返回 false）。
 pub impl @store.ObjectStore for AnyStore with put_if_match(
   self,
   key,
   expected,
   bs
 ) {
-  let ok = match self {
-    FS(s) => s.put_if_match(key, expected, bs)
-    S3Async(s) => @s3client.S3Client::put_if_match(s, key, bs, expected)
-    Sim(s) => s.put_if_match(key, expected, bs)
-    Chaos(s) => s.put_if_match(key, expected, bs)
-    NvmeCache(c) => @store.ObjectStore::put_if_match(c, key, expected, bs)
+  let max_attempts = 4
+  let mut attempt = 1
+  let mut ok = false
+  while attempt <= max_attempts {
+    let res : Result[Bool, Error] = try {
+      Ok(
+        match self {
+          FS(s) => s.put_if_match(key, expected, bs)
+          S3Async(s) => @s3client.S3Client::put_if_match(s, key, bs, expected)
+          Sim(s) => s.put_if_match(key, expected, bs)
+          Chaos(s) => s.put_if_match(key, expected, bs)
+          NvmeCache(c) => @store.ObjectStore::put_if_match(c, key, expected, bs)
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(v) => {
+        ok = v
+        // 412（CommitConflict）是合法 CAS 结果，不重试。
+        // 只有检测到瞬时 503/429/ConnectionReset 时才重试。
+        if !ok && attempt < max_attempts && is_transient_status(self) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          break
+        }
+      }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
   }
   if ok {
     meta_put(key, bs)
@@ -651,6 +1002,7 @@ pub impl @store.ObjectStore for AnyStore with put_if_match(
 }
 
 ///|
+/// get_range 实现：元数据 key 走全量 get，数据 key 有界重试（最多 4 次，含 TruncatedRangeGet）。
 pub impl @store.ObjectStore for AnyStore with get_range(self, key, offset, len) {
   if @meta.is_metadata_key(key) {
     match AnyStore::get(self, key) {
@@ -668,7 +1020,7 @@ pub impl @store.ObjectStore for AnyStore with get_range(self, key, offset, len) 
       None => None
     }
   } else {
-    match raw_get_range(self, key, offset, len) {
+    match raw_get_range_with_retry(self, key, offset, len) {
       Some(bs) => Some(bs)
       None => resolve_branch_get_range(self, key, offset, len)
     }
@@ -711,7 +1063,33 @@ pub impl @store.ObjectStore for AnyStore with get_range_many(self, ranges) {
 
 ///|
 pub impl @store.ObjectStore for AnyStore with list(self, prefix) {
-  let local_keys = raw_list(self, prefix)
+  let max_attempts = 4
+  let mut attempt = 1
+  let mut local_keys : Array[String] = []
+  while attempt <= max_attempts {
+    let res : Result[Array[String], Error] = try {
+      Ok(raw_list(self, prefix))
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(keys) =>
+        if keys.is_empty() && attempt < max_attempts && is_transient_status(self) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          local_keys = keys
+          break
+        }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
   resolve_branch_list(self, prefix, local_keys)
 }
 
@@ -729,10 +1107,106 @@ pub impl @store.ObjectStore for AnyStore with delete(self, key) {
 
 ///|
 pub impl @store.ObjectStore for AnyStore with head_version(self, key) {
-  match raw_head_version(self, key) {
+  let max_attempts = 4
+  let mut attempt = 1
+  let mut ver : String? = None
+  while attempt <= max_attempts {
+    let res : Result[String?, Error] = try {
+      Ok(raw_head_version(self, key))
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(Some(v)) => {
+        ver = Some(v)
+        break
+      }
+      Ok(None) =>
+        if attempt < max_attempts && is_transient_status(self) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          break
+        }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  match ver {
     Some(v) => Some(v)
     None => resolve_branch_head_version(self, key)
   }
+}
+
+///|
+/// put_parts：分片零拷贝写入。
+/// - S3 后端：委托 `S3Client::put_vectored`（计算总 Content-Length，逐片流式写入）。
+/// - FS/Sim/Chaos 后端：concat 所有分片后调用 put（保持 FsStore 原子 rename 语义）。
+/// 返回 true 表示成功，false 表示失败（S3 非 2xx 或 Chaos 耗尽重试）。
+///
+/// 带有限次指数退避重试（最多 4 次）以覆盖瞬时 503/429/ConnectionReset。
+pub async fn AnyStore::put_parts(
+  self : AnyStore,
+  key : String,
+  parts : Array[Bytes],
+) -> Bool {
+  let max_attempts = 4
+  let mut attempt = 1
+  let mut ok = true
+  while attempt <= max_attempts {
+    let res : Result[Bool, Error] = try {
+      Ok(
+        match self {
+          S3Async(s) => @s3client.S3Client::put_vectored(s, key, parts)
+          FS(s) => {
+            s.put(key, concat_parts(parts))
+            true
+          }
+          Sim(s) => {
+            s.put(key, concat_parts(parts))
+            true
+          }
+          Chaos(s) => {
+            s.put(key, concat_parts(parts))
+            !is_transient_status(self)
+          }
+          NvmeCache(c) => {
+            @store.ObjectStore::put(c, key, concat_parts(parts))
+            !is_transient_status(self)
+          }
+        },
+      )
+    } catch {
+      e => Err(e)
+    }
+    match res {
+      Ok(v) => {
+        ok = v
+        if !ok && attempt < max_attempts && is_transient_status(self) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          break
+        }
+      }
+      Err(e) =>
+        if attempt < max_attempts && is_transient_error(e) {
+          anystore_backoff(attempt)
+          attempt += 1
+        } else {
+          raise e
+        }
+    }
+  }
+  if ok && @meta.is_metadata_key(key) {
+    meta_put(key, concat_parts(parts))
+  }
+  ok
 }
 
 fn parse_sim_seed() -> UInt {
@@ -3849,7 +4323,22 @@ async fn dispatch(
             _ => ""
           }
           handle_write(store, ns, body, conn) catch {
-            _ => respond(conn, 400, "{\"error\":\"write failed (see server log)\"}")
+            e => {
+              let status = http_error_status(e)
+              if status == 503 {
+                respond(
+                  conn,
+                  503,
+                  "{\"error\":\"service unavailable (upstream transient error)\"}",
+                )
+              } else {
+                respond(
+                  conn,
+                  status,
+                  "{\"error\":\"write failed (see server log)\"}",
+                )
+              }
+            }
           }
         }
         ("query", Post) => {
@@ -3867,8 +4356,17 @@ async fn dispatch(
                 @core.CommitConflict(s) => "CommitConflict(\{s})"
                 _ => "\{e}"
               }
+              let status = http_error_status(e)
               println("[serve query error] \{msg}")
-              respond(conn, 400, "{\"error\":\"query failed: \{msg}\"}")
+              if status == 503 {
+                respond(
+                  conn,
+                  503,
+                  "{\"error\":\"service unavailable: \{msg}\"}",
+                )
+              } else {
+                respond(conn, status, "{\"error\":\"query failed: \{msg}\"}")
+              }
             }
           }
         }

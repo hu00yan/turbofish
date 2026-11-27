@@ -27,14 +27,11 @@ extern "C" fn nvme_c_read(
 
 ///|
 #borrow(buf)
-extern "C" fn nvme_c_write(
+extern "C" fn nvme_c_write_bytes(
   fd : Int,
-  buf : FixedArray[Byte],
+  buf : Bytes,
   count : UInt64,
 ) -> Int64 = "write"
-
-///|
-extern "C" fn nvme_c_lseek(fd : Int, offset : Int64, whence : Int) -> Int64 = "lseek"
 
 ///|
 extern "C" fn nvme_c_close(fd : Int) -> Int = "close"
@@ -90,32 +87,30 @@ fn nvme_fd_read_all(fd : Int, buf : FixedArray[Byte]) -> Bool {
 }
 
 ///|
-fn nvme_fd_write_all(fd : Int, buf : FixedArray[Byte]) -> Bool {
-  let n = buf.length()
+fn nvme_fd_write_bytes_all(fd : Int, data : Bytes) -> Bool {
+  let n = data.length()
   if n == 0 {
     return true
   }
-  let put = nvme_c_write(fd, buf, n.to_uint64())
+  let put = nvme_c_write_bytes(fd, data, n.to_uint64())
   put == n.to_int64()
 }
 
 ///|
-fn nvme_disk_read(path : String) -> Bytes? {
-  let fd = nvme_c_open_ro(nvme_cstr(path), 0)
+/// 按已知字节长度直接读取缓存文件，省去热命中时的 lseek(SEEK_END) / lseek(SEEK_SET) 与重复 cstr 分配。
+fn nvme_disk_read_exact(c_path : Bytes, expected_size : Int64) -> Bytes? {
+  if expected_size < 0L || expected_size > 2147483647L {
+    return None
+  }
+  let fd = nvme_c_open_ro(c_path, 0)
   if fd < 0 {
     return None
   }
-  let size = nvme_c_lseek(fd, 0L, 2)
-  if size < 0L || size > 2147483647L {
-    ignore(nvme_c_close(fd))
-    return None
-  }
-  if size == 0L {
+  if expected_size == 0L {
     ignore(nvme_c_close(fd))
     return Some(b"")
   }
-  ignore(nvme_c_lseek(fd, 0L, 0))
-  let buf = FixedArray::make(size.to_int(), b'\x00')
+  let buf = FixedArray::make(expected_size.to_int(), b'\x00')
   let ok = nvme_fd_read_all(fd, buf)
   ignore(nvme_c_close(fd))
   if ok {
@@ -126,23 +121,26 @@ fn nvme_disk_read(path : String) -> Bytes? {
 }
 
 ///|
-fn nvme_disk_write_atomic(path : String, data : Bytes) -> Bool {
-  let tmp = path + ".tmp"
-  let fd = nvme_c_creat(nvme_cstr(tmp), 420U)
+fn nvme_disk_write_atomic(
+  c_path : Bytes,
+  c_tmp : Bytes,
+  data : Bytes,
+) -> Bool {
+  let fd = nvme_c_creat(c_tmp, 420U)
   if fd < 0 {
     return false
   }
-  if data.length() > 0 && !nvme_fd_write_all(fd, data.to_fixedarray()) {
+  if data.length() > 0 && !nvme_fd_write_bytes_all(fd, data) {
     ignore(nvme_c_close(fd))
-    ignore(nvme_c_unlink(nvme_cstr(tmp)))
+    ignore(nvme_c_unlink(c_tmp))
     return false
   }
   if nvme_c_close(fd) != 0 {
-    ignore(nvme_c_unlink(nvme_cstr(tmp)))
+    ignore(nvme_c_unlink(c_tmp))
     return false
   }
-  if nvme_c_rename(nvme_cstr(tmp), nvme_cstr(path)) != 0 {
-    ignore(nvme_c_unlink(nvme_cstr(tmp)))
+  if nvme_c_rename(c_tmp, c_path) != 0 {
+    ignore(nvme_c_unlink(c_tmp))
     return false
   }
   true
@@ -163,14 +161,48 @@ fn hex_u64(v : UInt64) -> String {
 
 ///|
 /// 双 64 位 FNV-1a 哈希生成稳定无冲突的磁盘文件名，避免目录层级与非法路径字符问题。
+/// 直接迭代字符串 UTF-8 字节，避免中间 @utf8.encode 分配。
 fn hash_cache_key(ck : String) -> String {
   let mut h1 = 14695981039346656037UL
   let mut h2 = 1099511628211UL
-  let bytes = @utf8.encode(ck)
-  for b in bytes {
-    let x = b.to_uint64()
-    h1 = (h1 ^ x) * 1099511628211UL
-    h2 = (h2 ^ (x + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+  for ch in ck.iter() {
+    let cp = ch.to_int()
+    // 手动 UTF-8 编码（1–4 字节），与 @utf8.encode 语义一致
+    if cp < 0x80 {
+      let x = cp.to_uint64()
+      h1 = (h1 ^ x) * 1099511628211UL
+      h2 = (h2 ^ (x + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+    } else if cp < 0x800 {
+      let b0 = (0xC0 | (cp >> 6)).to_uint64()
+      let b1 = (0x80 | (cp & 0x3F)).to_uint64()
+      h1 = (h1 ^ b0) * 1099511628211UL
+      h2 = (h2 ^ (b0 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b1) * 1099511628211UL
+      h2 = (h2 ^ (b1 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+    } else if cp < 0x10000 {
+      let b0 = (0xE0 | (cp >> 12)).to_uint64()
+      let b1 = (0x80 | ((cp >> 6) & 0x3F)).to_uint64()
+      let b2 = (0x80 | (cp & 0x3F)).to_uint64()
+      h1 = (h1 ^ b0) * 1099511628211UL
+      h2 = (h2 ^ (b0 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b1) * 1099511628211UL
+      h2 = (h2 ^ (b1 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b2) * 1099511628211UL
+      h2 = (h2 ^ (b2 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+    } else {
+      let b0 = (0xF0 | (cp >> 18)).to_uint64()
+      let b1 = (0x80 | ((cp >> 12) & 0x3F)).to_uint64()
+      let b2 = (0x80 | ((cp >> 6) & 0x3F)).to_uint64()
+      let b3 = (0x80 | (cp & 0x3F)).to_uint64()
+      h1 = (h1 ^ b0) * 1099511628211UL
+      h2 = (h2 ^ (b0 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b1) * 1099511628211UL
+      h2 = (h2 ^ (b1 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b2) * 1099511628211UL
+      h2 = (h2 ^ (b2 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+      h1 = (h1 ^ b3) * 1099511628211UL
+      h2 = (h2 ^ (b3 + 0x9e3779b97f4a7c15UL)) * 6364136223846793005UL
+    }
   }
   hex_u64(h1) + hex_u64(h2)
 }
@@ -194,7 +226,7 @@ fn is_mutable_head_key(key : String) -> Bool {
 
 ///|
 struct NvmeCacheEntry {
-  disk_path : String
+  c_disk_path : Bytes
   size : Int64
   mut last_used : UInt64
 }
@@ -285,7 +317,7 @@ fn[S] NvmeBlockCache::remove_entry(
       if self.current_bytes < 0L {
         self.current_bytes = 0L
       }
-      ignore(nvme_c_unlink(nvme_cstr(e.disk_path)))
+      ignore(nvme_c_unlink(e.c_disk_path))
     }
     None => ()
   }
@@ -318,7 +350,7 @@ fn[S] NvmeBlockCache::read_cached(
 ) -> Bytes? {
   match self.entries.get(cache_key) {
     Some(e) =>
-      match nvme_disk_read(e.disk_path) {
+      match nvme_disk_read_exact(e.c_disk_path, e.size) {
         Some(bs) => {
           self.tick = self.tick + 1UL
           e.last_used = self.tick
@@ -357,12 +389,14 @@ fn[S] NvmeBlockCache::write_cached(
     return
   }
   let path = self.disk_path_for(cache_key)
-  if !nvme_disk_write_atomic(path, bs) {
+  let c_path = nvme_cstr(path)
+  let c_tmp = nvme_cstr(path + ".tmp")
+  if !nvme_disk_write_atomic(c_path, c_tmp, bs) {
     return
   }
   self.tick = self.tick + 1UL
   self.entries.set(cache_key, {
-    disk_path: path,
+    c_disk_path: c_path,
     size,
     last_used: self.tick,
   })
@@ -420,34 +454,57 @@ pub impl[S : ObjectStore] ObjectStore for NvmeBlockCache[S] with fn get_many(
   let n = keys.length()
   let out : Array[Bytes?] = Array::make(n, None)
   let missing_keys : Array[String] = []
-  let missing_idx : Array[Int] = []
+  let missing_cks : Array[String] = []
+  let missing_mutable : Array[Bool] = []
+  // 每个唯一缺失 key 映射到所有请求下标，避免批内重复 key 多次回源与重复落盘
+  let missing_slots : Array[Array[Int]] = []
+  let miss_pos : Map[String, Int] = Map([])
   for i in 0..<n {
     let key = keys[i]
-    if is_mutable_head_key(key) {
-      missing_keys.push(key)
-      missing_idx.push(i)
-      continue
-    }
-    let ck = cache_key_get(key)
-    match self.read_cached(ck) {
-      Some(bs) => out[i] = Some(bs)
-      None => {
-        self.misses = self.misses + 1
-        missing_keys.push(key)
-        missing_idx.push(i)
+    let is_mut = is_mutable_head_key(key)
+    if !is_mut {
+      let ck = cache_key_get(key)
+      match self.read_cached(ck) {
+        Some(bs) => {
+          out[i] = Some(bs)
+          continue
+        }
+        None => self.misses = self.misses + 1
+      }
+      match miss_pos.get(key) {
+        Some(pos) => missing_slots[pos].push(i)
+        None => {
+          miss_pos.set(key, missing_keys.length())
+          missing_keys.push(key)
+          missing_cks.push(ck)
+          missing_mutable.push(false)
+          missing_slots.push([i])
+        }
+      }
+    } else {
+      match miss_pos.get(key) {
+        Some(pos) => missing_slots[pos].push(i)
+        None => {
+          miss_pos.set(key, missing_keys.length())
+          missing_keys.push(key)
+          missing_cks.push("")
+          missing_mutable.push(true)
+          missing_slots.push([i])
+        }
       }
     }
   }
   if !missing_keys.is_empty() {
     let fetched = self.inner.get_many(missing_keys)
     for j in 0..<missing_keys.length() {
-      let key = missing_keys[j]
       match fetched[j] {
         Some(bs) => {
-          if !is_mutable_head_key(key) {
-            self.write_cached(key, cache_key_get(key), bs)
+          if !missing_mutable[j] {
+            self.write_cached(missing_keys[j], missing_cks[j], bs)
           }
-          out[missing_idx[j]] = Some(bs)
+          for slot in missing_slots[j] {
+            out[slot] = Some(bs)
+          }
         }
         None => ()
       }
@@ -541,8 +598,10 @@ pub impl[S : ObjectStore] ObjectStore for NvmeBlockCache[S] with fn put_many(
   self : NvmeBlockCache[S],
   items : Array[(String, Bytes)],
 ) -> Unit {
-  for kv in items {
-    self.invalidate(kv.0)
+  if !self.key_index.is_empty() {
+    for kv in items {
+      self.invalidate(kv.0)
+    }
   }
   self.inner.put_many(items)
 }

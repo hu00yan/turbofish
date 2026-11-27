@@ -32,6 +32,23 @@ fn normalize_center(data : Array[Float], base : Int, dim : Int) -> Unit {
 }
 
 ///|
+/// Array[Float] → little-endian Bytes（每个 f32 占 4 字节）。
+/// 用于将 kmeans 中心/查询向量转换为批量 SIMD 核函数所需的字节布局。
+fn pack_floats_le(arr : Array[Float], off : Int, len : Int) -> Bytes {
+  let total = len * 4
+  let out : FixedArray[Byte] = FixedArray::make(total, b'\x00')
+  for i in 0..<len {
+    let bits = arr[off + i].reinterpret_as_uint()
+    let base = i * 4
+    out[base] = (bits & 0xFFU).to_byte()
+    out[base + 1] = ((bits >> 8) & 0xFFU).to_byte()
+    out[base + 2] = ((bits >> 16) & 0xFFU).to_byte()
+    out[base + 3] = ((bits >> 24) & 0xFFU).to_byte()
+  }
+  Bytes::from_array(out)
+}
+
+///|
 ///|
 /// Lloyd kmeans：
 /// - 确定性采样 min(nlist*8, docs.length()) 条向量（Rng 种子 42）
@@ -41,6 +58,9 @@ fn normalize_center(data : Array[Float], base : Int, dim : Int) -> Unit {
 /// - docs 为空 / dim 为 0 / nlist<=0 时返回空中心（dim=0 或 k=0）
 /// euclidean=true：l2sq 分配、中心取原始均值不归一化（欧氏 IVF 语义）；
 /// 否则 cosine 分配、中心归一化（默认，旧行为）。
+///
+/// 分配步使用 @core.l2sq_f32_batch / @core.dot_f32_batch 批量 SIMD 核，
+/// 将 N 条样本 × K 个中心的距离计算向量化，在 NEON/AVX2 上显著加速。
 pub fn train_centroids(
   docs : Array[@core.Doc],
   nlist : Int,
@@ -94,6 +114,26 @@ pub fn train_centroids(
   for _ in 0..<k {
     counts.push(0)
   }
+  // 批量 SIMD 分配缓冲区：预打包样本向量与输出数组，跨迭代复用
+  let batch_out : FixedArray[Double] = FixedArray::make(k, 0.0)
+  let sample_stride_bytes = dim * 4
+  let sample_raw : FixedArray[Byte] = FixedArray::make(
+    sample_n * sample_stride_bytes,
+    b'\x00',
+  )
+  for si in 0..<sample_n {
+    let v = docs[idx[si]].vector
+    let v_base = si * sample_stride_bytes
+    for f in 0..<dim {
+      let bits = v[f].reinterpret_as_uint()
+      let base = v_base + f * 4
+      sample_raw[base] = (bits & 0xFFU).to_byte()
+      sample_raw[base + 1] = ((bits >> 8) & 0xFFU).to_byte()
+      sample_raw[base + 2] = ((bits >> 16) & 0xFFU).to_byte()
+      sample_raw[base + 3] = ((bits >> 24) & 0xFFU).to_byte()
+    }
+  }
+  let sample_bytes = Bytes::from_array(sample_raw)
   for _ in 0..<iters {
     for i in 0..<(k * dim) {
       sums[i] = 0.0
@@ -101,30 +141,51 @@ pub fn train_centroids(
     for c in 0..<k {
       counts[c] = 0
     }
-    // 分配：归一化中心内积最大 = cosine 距离最小；euclidean 时 l2sq 最小
+    // 预打包中心为 LE bytes（每次更新中心后重新打包）
+    let centroids_bytes = pack_floats_le(data, 0, k * dim)
+    // 分配：用批量 SIMD 核一次计算当前样本到所有 k 个中心的距离
+    // cosine 模式：centroids 已归一化 → 点积最大 ≡ cosine 距离最小
+    // euclidean 模式：l2sq 最小
     for si in 0..<sample_n {
       let v = docs[idx[si]].vector
-      let mut best = 0
-      let mut best_d = if euclidean {
-        @core.l2sq_f32(v, 0, data, 0, dim)
+      let q_off = si * sample_stride_bytes
+      if euclidean {
+        @core.l2sq_f32_batch(
+          sample_bytes, q_off, centroids_bytes, 0, dim, k, batch_out,
+        )
+        // 找 l2sq 最小的中心
+        let mut best = 0
+        let mut best_d = batch_out[0]
+        for c in 1..<k {
+          if batch_out[c] < best_d {
+            best_d = batch_out[c]
+            best = c
+          }
+        }
+        counts[best] = counts[best] + 1
+        let base = best * dim
+        for f in 0..<dim {
+          sums[base + f] = sums[base + f] + v[f].to_double()
+        }
       } else {
-        @core.cosine_dist_f32(v, 0, data, 0, dim)
-      }
-      for c in 1..<k {
-        let d = if euclidean {
-          @core.l2sq_f32(v, 0, data, c * dim, dim)
-        } else {
-          @core.cosine_dist_f32(v, 0, data, c * dim, dim)
+        // cosine：中心已归一化，dot 最大 ≡ cosine 最小
+        @core.dot_f32_batch(
+          sample_bytes, q_off, centroids_bytes, 0, dim, k, batch_out,
+        )
+        // 找 dot 最大的中心
+        let mut best = 0
+        let mut best_d = batch_out[0]
+        for c in 1..<k {
+          if batch_out[c] > best_d {
+            best_d = batch_out[c]
+            best = c
+          }
         }
-        if d < best_d {
-          best_d = d
-          best = c
+        counts[best] = counts[best] + 1
+        let base = best * dim
+        for f in 0..<dim {
+          sums[base + f] = sums[base + f] + v[f].to_double()
         }
-      }
-      counts[best] = counts[best] + 1
-      let base = best * dim
-      for f in 0..<dim {
-        sums[base + f] = sums[base + f] + v[f].to_double()
       }
     }
     // 更新：均值 → （cosine）归一化；空簇用随机样本重置

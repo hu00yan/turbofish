@@ -222,3 +222,34 @@ test "get_range 的本地切片逻辑（服务端忽略 Range 时）" {
   assert_eq(slice_bytes(body, 10, 5).length(), 0)
   assert_eq(slice_bytes(body, 2, 0).length(), 0)
 }
+
+///|
+test "max_inflight 默认值与 S3_MAX_INFLIGHT 解析" {
+  assert_eq(parse_max_inflight(None), 32)
+  assert_eq(parse_max_inflight(Some("")), 32)
+  assert_eq(parse_max_inflight(Some("0")), 32)
+  assert_eq(parse_max_inflight(Some("-4")), 32)
+  assert_eq(parse_max_inflight(Some("abc")), 32)
+  assert_eq(parse_max_inflight(Some("64")), 64)
+  assert_eq(parse_max_inflight(Some(" 48 ")), 48)
+
+  let c = test_client()
+  assert_eq(c.max_inflight, 32)
+  assert_eq(c.max_attempts, 4)
+}
+
+///|
+test "Retry-After 解析与指数退避计算" {
+  assert_eq(parse_retry_after_ms(None), None)
+  assert_eq(parse_retry_after_ms(Some("")), None)
+  assert_eq(parse_retry_after_ms(Some("abc")), None)
+  assert_eq(parse_retry_after_ms(Some("0")), Some(0))
+  assert_eq(parse_retry_after_ms(Some("2")), Some(2000))
+  assert_eq(parse_retry_after_ms(Some(" 5 ")), Some(5000))
+  assert_eq(parse_retry_after_ms(Some("999")), Some(60000))
+
+  assert_eq(backoff_delay_ms(1), 50)
+  assert_eq(backoff_delay_ms(2), 100)
+  assert_eq(backoff_delay_ms(3), 200)
+  assert_eq(backoff_delay_ms(10), 2000)
+}

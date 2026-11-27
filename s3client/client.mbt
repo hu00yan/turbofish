@@ -42,10 +42,59 @@ priv struct RawResponse {
 const DEFAULT_MAX_KEYS : Int = 1000
 
 ///|
+/// 默认并发连接数（可通过 S3_MAX_INFLIGHT 环境变量覆盖）
+const DEFAULT_MAX_INFLIGHT : Int = 32
+
+///|
+/// 默认最大尝试次数（1 次首次请求 + 最多 3 次重试）
+const DEFAULT_MAX_ATTEMPTS : Int = 4
+
+///|
 /// 退避基数（毫秒）与上限
 const BACKOFF_BASE_MS : Int = 50
 
 const BACKOFF_CAP_MS : Int = 2000
+
+///|
+/// Retry-After 上限（毫秒）
+const RETRY_AFTER_CAP_MS : Int = 60000
+
+///|
+fn parse_non_neg_int(s : String) -> Int? {
+  let t = s.trim()
+  if t.is_empty() {
+    return None
+  }
+  let mut acc = 0
+  for ch in t {
+    if ch < '0' || ch > '9' {
+      return None
+    }
+    let digit = ch.to_int() - '0'.to_int()
+    if acc > (2147483647 - digit) / 10 {
+      return Some(2147483647)
+    }
+    acc = acc * 10 + digit
+  }
+  Some(acc)
+}
+
+///|
+fn parse_max_inflight(raw : String?) -> Int {
+  match raw {
+    Some(s) =>
+      match parse_non_neg_int(s) {
+        Some(v) => if v < 1 { DEFAULT_MAX_INFLIGHT } else { v }
+        None => DEFAULT_MAX_INFLIGHT
+      }
+    None => DEFAULT_MAX_INFLIGHT
+  }
+}
+
+///|
+pub fn default_max_inflight() -> Int {
+  parse_max_inflight(@env.get_env_var("S3_MAX_INFLIGHT"))
+}
 
 pub struct ClientLeaseHandler {
   acquire_fn : (String, String, Int64) -> Bool
@@ -84,8 +133,8 @@ pub fn S3Client::new(
   region : String,
   access_key : String,
   secret_key : String,
-  max_inflight~ : Int = 16,
-  max_attempts~ : Int = 3,
+  max_inflight~ : Int = default_max_inflight(),
+  max_attempts~ : Int = DEFAULT_MAX_ATTEMPTS,
   now_amz_date? : (() -> String)? = None,
 ) -> S3Client {
   let (scheme, host) = split_endpoint(endpoint)
@@ -467,8 +516,27 @@ fn is_retryable_status(status : Int) -> Bool {
 }
 
 ///|
-/// 指数退避 + 抖动（0.75x..1.25x 区间内的离散抖动）。
-async fn S3Client::backoff(attempt : Int) -> Unit {
+fn parse_retry_after_ms(header : String?) -> Int? {
+  match header {
+    Some(v) =>
+      match parse_non_neg_int(v) {
+        Some(secs) => {
+          let cap_secs = RETRY_AFTER_CAP_MS / 1000
+          let ms = if secs > cap_secs {
+            RETRY_AFTER_CAP_MS
+          } else {
+            secs * 1000
+          }
+          Some(ms)
+        }
+        None => None
+      }
+    None => None
+  }
+}
+
+///|
+fn backoff_delay_ms(attempt : Int) -> Int {
   let mut delay = BACKOFF_BASE_MS
   let mut i = 1
   while i < attempt && delay < BACKOFF_CAP_MS {
@@ -476,11 +544,27 @@ async fn S3Client::backoff(attempt : Int) -> Unit {
     i += 1
   }
   if delay > BACKOFF_CAP_MS {
-    delay = BACKOFF_CAP_MS
+    BACKOFF_CAP_MS
+  } else {
+    delay
   }
-  let base = delay - delay / 4
-  let jitter = rand_below(delay / 2 + 1)
-  @async.sleep(base + jitter)
+}
+
+///|
+/// 指数退避 + 抖动（0.75x..1.25x 区间内的离散抖动）；若存在 Retry-After 则优先遵守。
+async fn S3Client::backoff(
+  attempt : Int,
+  retry_after : String?,
+) -> Unit {
+  match parse_retry_after_ms(retry_after) {
+    Some(ms) => if ms > 0 { @async.sleep(ms) }
+    None => {
+      let delay = backoff_delay_ms(attempt)
+      let base = delay - delay / 4
+      let jitter = rand_below(delay / 2 + 1)
+      @async.sleep(base + jitter)
+    }
+  }
 }
 
 ///|
@@ -529,7 +613,11 @@ async fn S3Client::send(
         Err(e) => raise e
       }
     }
-    S3Client::backoff(attempt)
+    let retry_after = match res {
+      Ok(r) => header_get(r.headers, "retry-after")
+      Err(_) => None
+    }
+    S3Client::backoff(attempt, retry_after)
     attempt += 1
   }
   raise S3ClientError::MalformedResponse("retry loop exhausted")

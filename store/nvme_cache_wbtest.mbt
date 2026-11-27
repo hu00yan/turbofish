@@ -125,3 +125,44 @@ async test "nvme_cache: put, put_if_match, and delete invalidate cached blocks" 
   assert_eq(cache.get("ns/obj"), None)
   assert_eq(cache.get_range("ns/obj", 0, 2), None)
 }
+
+///|
+async test "nvme_cache: get_range_many partial hit only forwards misses and merges in order" {
+  let mem = MemStore::new()
+  let cache = NvmeBlockCache::new(mem, nvme_temp_dir("partial_range"), 16)
+  mem.put("seg/a", @utf8.encode("0123456789abcdef"))
+  mem.put("seg/b", @utf8.encode("ABCDEFGHIJKLMNOP"))
+
+  // Pre-warm two ranges: (seg/a, 0, 4) and (seg/b, 8, 4)
+  assert_eq(cache.get_range("seg/a", 0, 4), Some(b"0123"))
+  assert_eq(cache.get_range("seg/b", 8, 4), Some(b"IJKL"))
+  assert_eq(mem.cost().ranged_gets, 2)
+
+  // Batch with 2 hits + 2 misses + 1 missing key, interleaved
+  let res = cache.get_range_many([
+    ("seg/a", 0, 4),
+    ("seg/a", 4, 4),
+    ("seg/missing", 0, 4),
+    ("seg/b", 8, 4),
+    ("seg/b", 0, 4),
+  ])
+  assert_eq(res.length(), 5)
+  assert_eq(res[0], Some(b"0123"))
+  assert_eq(res[1], Some(b"4567"))
+  assert_eq(res[2], None)
+  assert_eq(res[3], Some(b"IJKL"))
+  assert_eq(res[4], Some(b"ABCD"))
+
+  // Only the 3 misses should have been forwarded to inner.get_range_many
+  assert_eq(mem.cost().ranged_gets, 5)
+
+  // Repeating the 4 existing ranges now hits NVMe cache completely -> 0 new ranged_gets
+  let res2 = cache.get_range_many([
+    ("seg/a", 0, 4),
+    ("seg/a", 4, 4),
+    ("seg/b", 8, 4),
+    ("seg/b", 0, 4),
+  ])
+  assert_eq(res2, [Some(b"0123"), Some(b"4567"), Some(b"IJKL"), Some(b"ABCD")])
+  assert_eq(mem.cost().ranged_gets, 5)
+}

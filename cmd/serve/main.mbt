@@ -480,7 +480,7 @@ async fn slab_embedded_meta(store : AnyStore, key : String) -> Bytes? {
   }
   let slab_key = @build.segment_slab_key(ns, seg_id)
   let prefetch = 16384
-  let head_bs = match raw_get_range(store, slab_key, 0, prefetch) {
+  let head_bs = match AnyStore::get_range(store, slab_key, 0, prefetch) {
     Some(bs) => bs
     None => return None
   }
@@ -500,7 +500,7 @@ async fn slab_embedded_meta(store : AnyStore, key : String) -> Bytes? {
         _ => return None
       }
     } else {
-      let tail_bs = match raw_get_range(store, slab_key, ioff, prefetch) {
+      let tail_bs = match AnyStore::get_range(store, slab_key, ioff, prefetch) {
         Some(bs) => bs
         None => return None
       }
@@ -518,7 +518,7 @@ async fn slab_embedded_meta(store : AnyStore, key : String) -> Bytes? {
   if off + len <= head_bs.length() {
     index.get_slice(head_bs, "meta")
   } else {
-    raw_get_range(store, slab_key, off, len)
+    AnyStore::get_range(store, slab_key, off, len)
   }
 }
 

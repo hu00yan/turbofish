@@ -1402,3 +1402,115 @@ async test "cmd/serve: aggregate group_by category and public with filter" {
     _ => fail("expected object")
   }
 }
+
+///|
+async test "cmd/serve: copy_from + delete_by_filter survives cold restart (ns_cache cleared)" {
+  reset_coordinator_for_test()
+  reset_group_commit_for_test()
+  reset_branch_origins_for_test()
+  let sim_cfg = @simstore.SimConfig::aws_default(1304U)
+  let sim = @simstore.SimStore::new(sim_cfg)
+  let store : AnyStore = Sim(sim)
+  let src_ns = "r2live_src"
+  let branch_ns = "r2live_branch2"
+  let docs : Array[@core.Doc] = [
+    {
+      id: 1UL,
+      text: "alpha books document",
+      vector: [1.0, 0.0, 0.0, 0.0],
+      category: "books",
+      ts: 100L,
+      public: true,
+    },
+    {
+      id: 2UL,
+      text: "beta books document",
+      vector: [0.9, 0.1, 0.0, 0.0],
+      category: "books",
+      ts: 200L,
+      public: false,
+    },
+    {
+      id: 3UL,
+      text: "gamma music document",
+      vector: [0.0, 1.0, 0.0, 0.0],
+      category: "music",
+      ts: 300L,
+      public: true,
+    },
+  ]
+  let _ = submit_batch(store, src_ns, docs, [], true)
+
+  // Create zero-copy branch via copy_from
+  let copy_resp = execute_copy_from_json(
+    store,
+    branch_ns,
+    "{\"source\":\"r2live_src\"}",
+  )
+  assert_eq(copy_resp.contains("\"ok\":true"), true)
+
+  // Delete one doc by filter on the branched namespace
+  let del_resp = execute_delete_by_filter_json(
+    store,
+    branch_ns,
+    "{\"category\":\"books\",\"public\":true}",
+  )
+  assert_eq(del_resp.contains("\"deleted\":1"), true)
+
+  // Simulate cold serve.exe process restart: clear all in-memory namespace caches
+  active_ns.remove(src_ns)
+  active_ns.remove(branch_ns)
+  created_tokenizers.remove(src_ns)
+  created_tokenizers.remove(branch_ns)
+  created_metrics.remove(src_ns)
+  created_metrics.remove(branch_ns)
+  reset_branch_origins_for_test()
+  reset_coordinator_for_test()
+  reset_group_commit_for_test()
+
+  // Cold /aggregate on branched namespace must succeed with post-delete counts
+  let agg_resp = execute_aggregate_json(
+    store,
+    branch_ns,
+    "{\"group_by\":\"category\"}",
+  )
+  let j_agg = @json.parse(agg_resp) catch { _ => fail("bad aggregate json") }
+  match j_agg {
+    Object(m) => {
+      assert_eq(m.get("total"), Some(Json::number(2.0)))
+      match m.get("groups") {
+        Some(Object(g)) => {
+          assert_eq(g.get("books"), Some(Json::number(1.0)))
+          assert_eq(g.get("music"), Some(Json::number(1.0)))
+        }
+        _ => fail("expected groups object")
+      }
+    }
+    _ => fail("expected aggregate object")
+  }
+
+  // Cold /query on branched namespace must succeed and exclude deleted doc 1
+  let query_resp = execute_query_json(
+    store,
+    branch_ns,
+    "{\"vector\":[1.0,0.0,0.0,0.0],\"top_k\":10,\"include_attributes\":[\"text\",\"category\"]}",
+  )
+  let j_q = @json.parse(query_resp) catch { _ => fail("bad query json") }
+  match j_q {
+    Object(m) =>
+      match m.get("rows") {
+        Some(Array(rows)) => {
+          assert_eq(rows.length(), 2)
+          for row in rows {
+            match row {
+              Object(rm) =>
+                assert_eq(rm.get("id") == Some(Json::number(1.0)), false)
+              _ => fail("expected row object")
+            }
+          }
+        }
+        _ => fail("expected rows array")
+      }
+    _ => fail("expected query object")
+  }
+}

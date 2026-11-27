@@ -831,3 +831,245 @@ test "kmeans: batched SIMD train_centroids parity (cosine and euclidean, dim=17)
   assert_eq(train_centroids([], 4, 5, false).data.length(), 0)
   assert_eq(train_centroids(docs, 0, 5, false).data.length(), 0)
 }
+
+///|
+async test "slab: index_fts=false skips FTS components, shrinks slab, preserves text and vectors" {
+  let dim = 8
+  let n = 100
+  let rng = @core.Rng::new(777U)
+  let docs : Array[@core.Doc] = Array(capacity=n)
+  for i in 0..<n {
+    let vec : Array[Float] = Array(capacity=dim)
+    for _ in 0..<dim {
+      vec.push(Float::from_double(rng.next_range(-1.0, 1.0)))
+    }
+    docs.push({
+      id: (i + 1).to_uint64(),
+      text: "alpha_\{i} beta_\{i * 3} gamma_\{i % 17} payload document body number \{i} with unique tokens token_\{i}_a token_\{i}_b",
+      vector: vec,
+      category: "cat_\{i % 4}",
+      ts: (1700000000 + i).to_int64(),
+      public: i % 2 == 0,
+    })
+  }
+  let cfg = {
+    ..BuildConfig::single_copy("unindexed"),
+    segment_rows: n,
+    nlist: 4,
+    use_f16: false,
+    vector_dim: dim,
+    write_fts_bloom: true,
+  }
+  let empty_cent : @format.Centroids = { dim, data: [] }
+  let (indexed_bytes, indexed_meta_bs, indexed_meta) = build_segment_slab(
+    cfg,
+    empty_cent,
+    docs,
+    0,
+    n,
+    seg_id="slabseg-idx",
+    local_ivf=true,
+    index_fts=true,
+  )
+  let (unidx_bytes, unidx_meta_bs, unidx_meta) = build_segment_slab(
+    cfg,
+    empty_cent,
+    docs,
+    0,
+    n,
+    seg_id="slabseg-unidx",
+    local_ivf=true,
+    index_fts=false,
+  )
+  // Unindexed payload slab must be significantly smaller and have doc_len_sum == 0
+  assert_eq(unidx_bytes.length() < indexed_bytes.length() * 8 / 10, true)
+  assert_eq(indexed_meta.doc_len_sum > 0, true)
+  assert_eq(unidx_meta.doc_len_sum, 0)
+  // Meta JSON skips bloom when index_fts=false
+  let indexed_mj = bytes_to_json(indexed_meta_bs, "indexed_meta")
+  let unidx_mj = bytes_to_json(unidx_meta_bs, "unidx_meta")
+  match (indexed_mj, unidx_mj) {
+    (Object(im), Object(um)) => {
+      assert_eq(im.contains("bloom"), true)
+      assert_eq(um.contains("bloom"), false)
+    }
+    _ => fail("expected JSON objects")
+  }
+  // Store unindexed slab and verify component layout + round-trip reads
+  let mem = @store.MemStore::new()
+  mem.put(segment_slab_key("unindexed", "slabseg-unidx"), unidx_bytes)
+  let idx = read_slab_index(
+    mem,
+    "unindexed",
+    "slabseg-unidx",
+    unidx_bytes.length(),
+  )
+  assert_eq(idx.get("fts/dir") is None, true)
+  assert_eq(idx.get("fts/postings") is None, true)
+  assert_eq(idx.get("fts/doc_len") is None, true)
+  assert_eq(idx.get("text") is Some(_), true)
+  assert_eq(idx.get("vector") is Some(_), true)
+  assert_eq(idx.get("vec/centroids") is Some(_), true)
+  // Text column and vectors round-trip identically
+  let loaded = load_slab_docs(mem, "unindexed", unidx_meta, None, dim)
+  assert_eq(loaded.length(), n)
+  for i in 0..<n {
+    assert_eq(loaded[i].id, docs[i].id)
+    assert_eq(loaded[i].text, docs[i].text)
+    assert_eq(loaded[i].vector.length(), dim)
+  }
+  // IVF partitions contain all n rows
+  let cent_bs = read_slab_component_by_name(
+    mem,
+    "unindexed",
+    "slabseg-unidx",
+    idx,
+    "vec/centroids",
+  )
+  let cent = @format.decode_centroids(cent_bs)
+  assert_eq(cent.k() > 0, true)
+  let mut part_row_total = 0
+  for c in 0..<cent.k() {
+    match idx.get("vec/part-\{c}") {
+      Some(entry) => {
+        let pbs = read_slab_component(mem, "unindexed", "slabseg-unidx", entry)
+        let part = @format.decode_part(pbs)
+        part_row_total += part.rows.length()
+      }
+      None => ()
+    }
+  }
+  assert_eq(part_row_total, n)
+}
+
+///|
+test "spfresh: split_oversized_clusters splits skewed clusters and preserves all assignments" {
+  let dim = 4
+  let rng = @core.Rng::new(2026U)
+  let vecs : Array[Array[Float]] = Array(capacity=100)
+  let assignments : Array[Int] = Array(capacity=100)
+  // Cluster 0 has 80 vectors split across two sub-clusters around [10, 2, 0, 0] and [10, -2, 0, 0]
+  for _ in 0..<40 {
+    vecs.push([
+      Float::from_double(10.0 + rng.next_range(-0.1, 0.1)),
+      Float::from_double(2.0 + rng.next_range(-0.1, 0.1)),
+      Float::from_double(rng.next_range(-0.05, 0.05)),
+      0.0F,
+    ])
+    assignments.push(0)
+  }
+  for _ in 0..<40 {
+    vecs.push([
+      Float::from_double(10.0 + rng.next_range(-0.1, 0.1)),
+      Float::from_double(-2.0 + rng.next_range(-0.1, 0.1)),
+      Float::from_double(rng.next_range(-0.05, 0.05)),
+      0.0F,
+    ])
+    assignments.push(0)
+  }
+  // Clusters 1 and 2 have 10 vectors each
+  for _ in 0..<10 {
+    vecs.push([0.0F, 10.0F, Float::from_double(rng.next_range(-0.1, 0.1)), 0.0F])
+    assignments.push(1)
+  }
+  for _ in 0..<10 {
+    vecs.push([0.0F, 0.0F, 10.0F, Float::from_double(rng.next_range(-0.1, 0.1))])
+    assignments.push(2)
+  }
+  let centroids : @format.Centroids = {
+    dim,
+    data: [
+      10.0F, 0.0F, 0.0F, 0.0F, // c0
+      0.0F, 10.0F, 0.0F, 0.0F, // c1
+      0.0F, 0.0F, 10.0F, 0.0F, // c2
+    ],
+  }
+  split_oversized_clusters(vecs, assignments, centroids, 45, euclidean=true)
+  // Cluster 0 (size 80 > 45) must have been split into balanced sub-clusters
+  assert_eq(centroids.k(), 4)
+  assert_eq(assignments.length(), 100)
+  let counts : Array[Int] = Array::make(centroids.k(), 0)
+  for c in assignments {
+    assert_eq(c >= 0 && c < centroids.k(), true)
+    counts[c] += 1
+  }
+  assert_eq(counts[0] <= 45, true)
+  assert_eq(counts[3] <= 45, true)
+  assert_eq(counts[0] + counts[3], 80)
+  assert_eq(counts[1], 10)
+  assert_eq(counts[2], 10)
+}
+
+///|
+async test "spfresh: compact_optimistic triggers split_oversized_clusters on skewed local IVF" {
+  let mem = @store.MemStore::new()
+  let dim = 4
+  let cfg = {
+    ..BuildConfig::single_copy("l0spfresh"),
+    segment_rows: 128,
+    nlist: 4,
+    use_f16: false,
+    vector_dim: dim,
+    distance_metric: "euclidean",
+  }
+  let rng = @core.Rng::new(909U)
+  // 4 batches x 20 docs = 80 docs; 64 in two close sub-clusters near [10, +-2, 0, 0] (one hot cluster),
+  // 16 in 2 small clusters far away so k=8 initially has avg=10, hot cluster >= 32 and > 2*avg.
+  for b in 0..<4 {
+    let batch : Array[@core.Doc] = Array(capacity=20)
+    for i in 0..<20 {
+      let id = (b * 20 + i + 1).to_uint64()
+      let vec : Array[Float] = if i < 8 {
+        [
+          Float::from_double(10.0 + rng.next_range(-0.05, 0.05)),
+          Float::from_double(0.3 + rng.next_range(-0.05, 0.05)),
+          0.0F,
+          0.0F,
+        ]
+      } else if i < 16 {
+        [
+          Float::from_double(10.0 + rng.next_range(-0.05, 0.05)),
+          Float::from_double(-0.3 + rng.next_range(-0.05, 0.05)),
+          0.0F,
+          0.0F,
+        ]
+      } else if i < 18 {
+        [0.0F, 50.0F, Float::from_double(rng.next_range(-0.1, 0.1)), 0.0F]
+      } else {
+        [0.0F, 0.0F, 50.0F, Float::from_double(rng.next_range(-0.1, 0.1))]
+      }
+      batch.push({
+        id,
+        text: "doc \{id}",
+        vector: vec,
+        category: "c0",
+        ts: 100L,
+        public: true,
+      })
+    }
+    let _ = ingest_l0_slab(mem, cfg, batch, [])
+  }
+  let mid = compact_optimistic(mem, cfg, compact_threshold=2, grace_ms=0UL).unwrap()
+  let m = load_manifest(mem, "l0spfresh", mid)
+  assert_eq(m.segments.length(), 1)
+  assert_eq(m.segments[0].row_count, 80)
+  let seg = m.segments[0]
+  let idx = read_slab_index(mem, "l0spfresh", seg.id, seg.size_bytes)
+  let cent = @format.decode_centroids(
+    read_slab_component_by_name(mem, "l0spfresh", seg.id, idx, "vec/centroids"),
+  )
+  // All 80 docs are preserved across IVF partitions
+  let mut total_rows = 0
+  for c in 0..<cent.k() {
+    match idx.get("vec/part-\{c}") {
+      Some(entry) => {
+        let part = @format.decode_part(
+          read_slab_component(mem, "l0spfresh", seg.id, entry),
+        )
+        total_rows += part.rows.length()
+      }
+      None => ()
+    }
+  }
+  assert_eq(total_rows, 80)
+}

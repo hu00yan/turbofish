@@ -637,6 +637,173 @@ pub fn select_compaction_prefix(
 }
 
 ///|
+fn vec_dist(
+  a : Array[Float],
+  a_off : Int,
+  b : Array[Float],
+  b_off : Int,
+  dim : Int,
+  euclidean : Bool,
+) -> Double {
+  if euclidean {
+    @core.l2sq_f32(a, a_off, b, b_off, dim)
+  } else {
+    @core.cosine_dist_f32(a, a_off, b, b_off, dim)
+  }
+}
+
+///|
+fn compute_sub_centroid(
+  vecs : Array[Array[Float]],
+  indices : Array[Int],
+  dim : Int,
+  euclidean : Bool,
+) -> Array[Float] {
+  let acc : Array[Double] = Array::make(dim, 0.0)
+  let cnt = indices.length()
+  for idx in indices {
+    let v = vecs[idx]
+    for d in 0..<dim {
+      acc[d] += v[d].to_double()
+    }
+  }
+  let out : Array[Float] = Array(capacity=dim)
+  let inv = if cnt > 0 { 1.0 / cnt.to_double() } else { 1.0 }
+  for d in 0..<dim {
+    out.push(Float::from_double(acc[d] * inv))
+  }
+  if !euclidean {
+    normalize_center(out, 0, dim)
+  }
+  out
+}
+
+///|
+fn split_cluster_2means(
+  vecs : Array[Array[Float]],
+  members : Array[Int],
+  dim : Int,
+  euclidean : Bool,
+) -> (Array[Int], Array[Int], Array[Float], Array[Float])? {
+  if members.length() < 2 {
+    return None
+  }
+  // Farthest-pair initialization (deterministic)
+  let seed0 = members[0]
+  let mut seed_b = seed0
+  let mut max_d = -1.0
+  for idx in members {
+    let d = vec_dist(vecs[seed0], 0, vecs[idx], 0, dim, euclidean)
+    if d > max_d {
+      max_d = d
+      seed_b = idx
+    }
+  }
+  let mut seed_a = seed_b
+  max_d = -1.0
+  for idx in members {
+    let d = vec_dist(vecs[seed_b], 0, vecs[idx], 0, dim, euclidean)
+    if d > max_d {
+      max_d = d
+      seed_a = idx
+    }
+  }
+  if max_d <= 1.0e-12 {
+    return None
+  }
+  let mut c0 = vecs[seed_a].copy()
+  let mut c1 = vecs[seed_b].copy()
+  if !euclidean {
+    normalize_center(c0, 0, dim)
+    normalize_center(c1, 0, dim)
+  }
+  let mut left : Array[Int] = Array()
+  let mut right : Array[Int] = Array()
+  for _ in 0..<8 {
+    left = Array()
+    right = Array()
+    for idx in members {
+      let d0 = vec_dist(vecs[idx], 0, c0, 0, dim, euclidean)
+      let d1 = vec_dist(vecs[idx], 0, c1, 0, dim, euclidean)
+      if d0 <= d1 {
+        left.push(idx)
+      } else {
+        right.push(idx)
+      }
+    }
+    if left.is_empty() || right.is_empty() {
+      return None
+    }
+    c0 = compute_sub_centroid(vecs, left, dim, euclidean)
+    c1 = compute_sub_centroid(vecs, right, dim, euclidean)
+  }
+  Some((left, right, c0, c1))
+}
+
+///|
+/// SPFresh-style hot-cluster split: recursively splits any cluster whose size
+/// exceeds `max_cluster_size` using 2-means into balanced sub-clusters, updating
+/// `assignments` and `centroids` in-place.
+pub fn split_oversized_clusters(
+  vecs : Array[Array[Float]],
+  assignments : Array[Int],
+  centroids : @format.Centroids,
+  max_cluster_size : Int,
+  euclidean? : Bool = false,
+) -> Unit {
+  let n = vecs.length()
+  let dim = centroids.dim
+  if n == 0 ||
+    dim <= 0 ||
+    centroids.k() <= 0 ||
+    max_cluster_size < 2 ||
+    assignments.length() != n {
+    return
+  }
+  let unsplitable : Set[Int] = Set([])
+  for _ in 0..<n {
+    let k = centroids.k()
+    let counts : Array[Int] = Array::make(k, 0)
+    for c in assignments {
+      if c >= 0 && c < k {
+        counts[c] += 1
+      }
+    }
+    let mut target = -1
+    for c in 0..<k {
+      if counts[c] > max_cluster_size && !unsplitable.contains(c) {
+        target = c
+        break
+      }
+    }
+    if target < 0 {
+      break
+    }
+    let members : Array[Int] = Array(capacity=counts[target])
+    for i in 0..<n {
+      if assignments[i] == target {
+        members.push(i)
+      }
+    }
+    match split_cluster_2means(vecs, members, dim, euclidean) {
+      None => unsplitable.add(target)
+      Some((_left, right, c0, c1)) => {
+        for d in 0..<dim {
+          centroids.data[target * dim + d] = c0[d]
+        }
+        let new_cid = centroids.k()
+        for d in 0..<dim {
+          centroids.data.push(c1[d])
+        }
+        for idx in right {
+          assignments[idx] = new_cid
+        }
+      }
+    }
+  }
+}
+
+///|
 /// 无阻塞乐观 Rebase Compaction：
 /// 1. 拍起始快照 `M_start`，用 `select_compaction_prefix` 选出待合并的同层级段切片；
 /// 2. 段数 <= `compact_threshold`（且无待物理化墓碑或 threshold > 1）⇒ `None`；
@@ -727,6 +894,63 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
   // 合并段：只上传一次；重试期间复用（乐观 rebase 的关键）
   let merged_seg : @format.SegmentMeta? = if live.length() > 0 {
     let seg_id = new_slab_segment_id()
+    let precomputed_ivf : (@format.Centroids, Array[Int])? = if !want_global &&
+      cfg.vector_dim > 0 &&
+      live[0].vector.length() > 0 {
+      let n = live.length()
+      let dim = live[0].vector.length()
+      let r = n.to_double().sqrt().to_int()
+      let local_nlist = if r < 4 { 4 } else if r > 256 { 256 } else { r }
+      let euclidean = cfg.distance_metric == "euclidean"
+      let lc = train_centroids(live, local_nlist, 8, euclidean)
+      let k = lc.k()
+      if k > 0 {
+        let vecs : Array[Array[Float]] = Array(capacity=n)
+        let assignments : Array[Int] = Array(capacity=n)
+        let counts : Array[Int] = Array::make(k, 0)
+        for d in live {
+          vecs.push(d.vector)
+          let mut best = 0
+          let mut best_d = vec_dist(d.vector, 0, lc.data, 0, dim, euclidean)
+          for c in 1..<k {
+            let dist = vec_dist(d.vector, 0, lc.data, c * dim, dim, euclidean)
+            if dist < best_d {
+              best_d = dist
+              best = c
+            }
+          }
+          assignments.push(best)
+          counts[best] += 1
+        }
+        let avg_size = n / k
+        let mut needs_split = false
+        for c in 0..<k {
+          if counts[c] > 2 * avg_size && counts[c] >= 32 {
+            needs_split = true
+            break
+          }
+        }
+        if needs_split {
+          let max_cluster_size = if 2 * avg_size < 31 {
+            31
+          } else {
+            2 * avg_size
+          }
+          split_oversized_clusters(
+            vecs,
+            assignments,
+            lc,
+            max_cluster_size,
+            euclidean~,
+          )
+        }
+        Some((lc, assignments))
+      } else {
+        None
+      }
+    } else {
+      None
+    }
     let (slab_bytes, _meta_bytes, meta) = build_segment_slab(
       cfg,
       cent,
@@ -735,6 +959,7 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
       live.length(),
       seg_id~,
       local_ivf=!want_global,
+      precomputed_ivf~,
     )
     store.put(segment_slab_key(ns, seg_id), slab_bytes)
     Some({ ..meta, routing_centroid: compute_routing_centroid(live) })

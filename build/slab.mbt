@@ -213,6 +213,8 @@ pub fn build_segment_slab(
   seg_id~ : String,
   index_at_end~ : Bool = false,
   local_ivf~ : Bool = false,
+  index_fts? : Bool = true,
+  precomputed_ivf? : (@format.Centroids, Array[Int])? = None,
 ) -> (Bytes, Bytes, @format.SegmentMeta) {
   let n = end - start
   let dim = docs[start].vector.length()
@@ -246,25 +248,27 @@ pub fn build_segment_slab(
     for f in d.vector {
       flat.push(f)
     }
-    let toks = @core.tokenize_with(cfg.fts_tokenizer, d.text)
-    doc_len.push(toks.length())
-    doc_len_sum += toks.length()
-    let row_tf : Map[String, Int] = Map([])
-    for t in toks {
-      let c = match row_tf.get(t) {
-        Some(c) => c
-        None => 0
+    if index_fts {
+      let toks = @core.tokenize_with(cfg.fts_tokenizer, d.text)
+      doc_len.push(toks.length())
+      doc_len_sum += toks.length()
+      let row_tf : Map[String, Int] = Map([])
+      for t in toks {
+        let c = match row_tf.get(t) {
+          Some(c) => c
+          None => 0
+        }
+        row_tf.set(t, c + 1)
       }
-      row_tf.set(t, c + 1)
-    }
-    for kv in row_tf.iter() {
-      let posting : @format.Posting = { row: r, tf: kv.1 }
-      match term_map.get(kv.0) {
-        Some(arr) => arr.push(posting)
-        None => {
-          let arr : Array[@format.Posting] = Array()
-          arr.push(posting)
-          term_map.set(kv.0, arr)
+      for kv in row_tf.iter() {
+        let posting : @format.Posting = { row: r, tf: kv.1 }
+        match term_map.get(kv.0) {
+          Some(arr) => arr.push(posting)
+          None => {
+            let arr : Array[@format.Posting] = Array()
+            arr.push(posting)
+            term_map.set(kv.0, arr)
+          }
         }
       }
     }
@@ -314,74 +318,98 @@ pub fn build_segment_slab(
     components.push(@format.SlabComponentPayload::new("vector", bs_vec, n))
   }
 
-  // 7. FTS components
-  let lists : Array[(String, Array[@format.Posting])] = Array()
-  for kv in term_map.iter() {
-    lists.push((kv.0, kv.1))
+  // 7. FTS components (skipped when index_fts=false for unindexed payload mode)
+  if index_fts {
+    let lists : Array[(String, Array[@format.Posting])] = Array()
+    for kv in term_map.iter() {
+      lists.push((kv.0, kv.1))
+    }
+    let built = @format.encode_fts(lists)
+    let dir_b = Buffer()
+    dir_b.write_bytesview(built.dir.exact_view(start=0, end=16))
+    dir_b.write_uint_le(n.reinterpret_as_uint())
+    dir_b.write_bytesview(built.dir.exact_view(start=20, end=built.dir.length()))
+    let bs_dir = dir_b.to_bytes()
+
+    components.push(
+      @format.SlabComponentPayload::new("fts/dir", bs_dir, lists.length()),
+    )
+    components.push(
+      @format.SlabComponentPayload::new(
+        "fts/postings",
+        built.postings,
+        built.entries.length(),
+      ),
+    )
+
+    let bs_dlen = @format.encode_col(@format.ColU32(doc_len), compress=true)
+    components.push(
+      @format.SlabComponentPayload::new("fts/doc_len", bs_dlen, n),
+    )
+    if cfg.write_blockmax {
+      let bs_blk = build_blockmax(built.entries, term_map, doc_len, 128)
+      components.push(
+        @format.SlabComponentPayload::new(
+          "fts/blockmax",
+          bs_blk,
+          built.entries.length(),
+        ),
+      )
+    }
   }
-  let built = @format.encode_fts(lists)
-  let dir_b = Buffer()
-  dir_b.write_bytesview(built.dir.exact_view(start=0, end=16))
-  dir_b.write_uint_le(n.reinterpret_as_uint())
-  dir_b.write_bytesview(built.dir.exact_view(start=20, end=built.dir.length()))
-  let bs_dir = dir_b.to_bytes()
 
-  components.push(
-    @format.SlabComponentPayload::new("fts/dir", bs_dir, lists.length()),
-  )
-  components.push(
-    @format.SlabComponentPayload::new(
-      "fts/postings",
-      built.postings,
-      built.entries.length(),
-    ),
-  )
-
-  let bs_dlen = @format.encode_col(@format.ColU32(doc_len), compress=true)
-  components.push(@format.SlabComponentPayload::new("fts/doc_len", bs_dlen, n))
-
-  // 8. Optional block stats & blockmax
+  // 8. Optional block stats
   if cfg.write_block_stats {
     let bs_bst = build_blockstats(tss, 256)
     components.push(
       @format.SlabComponentPayload::new("rows/blockstats", bs_bst, n),
     )
   }
-  if cfg.write_blockmax {
-    let bs_blk = build_blockmax(built.entries, term_map, doc_len, 128)
-    components.push(
-      @format.SlabComponentPayload::new("fts/blockmax", bs_blk, built.entries.length()),
-    )
-  }
 
   // 9. Vector partitions (if not global)
   let partitions : Array[Json] = Array()
   if !use_global {
-    let part_cent : @format.Centroids = if local_ivf && n > 0 && dim > 0 {
-      let r = n.to_double().sqrt().to_int()
-      let local_nlist = if r < 4 { 4 } else if r > 256 { 256 } else { r }
-      let seg_docs : Array[@core.Doc] = Array(capacity=n)
-      for i in start..<end {
-        seg_docs.push(docs[i])
+    let (part_cent, pre_assign) : (@format.Centroids, Array[Int]?) = match
+      precomputed_ivf {
+      Some((lc, assigns)) => {
+        if lc.k() > 0 {
+          components.push(
+            @format.SlabComponentPayload::new(
+              "vec/centroids",
+              @format.encode_centroids(lc),
+              lc.k(),
+            ),
+          )
+        }
+        (lc, Some(assigns))
       }
-      let lc = train_centroids(
-        seg_docs,
-        local_nlist,
-        8,
-        cfg.distance_metric == "euclidean",
-      )
-      if lc.k() > 0 {
-        components.push(
-          @format.SlabComponentPayload::new(
-            "vec/centroids",
-            @format.encode_centroids(lc),
-            lc.k(),
-          ),
-        )
-      }
-      lc
-    } else {
-      cent
+      None =>
+        if local_ivf && n > 0 && dim > 0 {
+          let r = n.to_double().sqrt().to_int()
+          let local_nlist = if r < 4 { 4 } else if r > 256 { 256 } else { r }
+          let seg_docs : Array[@core.Doc] = Array(capacity=n)
+          for i in start..<end {
+            seg_docs.push(docs[i])
+          }
+          let lc = train_centroids(
+            seg_docs,
+            local_nlist,
+            8,
+            cfg.distance_metric == "euclidean",
+          )
+          if lc.k() > 0 {
+            components.push(
+              @format.SlabComponentPayload::new(
+                "vec/centroids",
+                @format.encode_centroids(lc),
+                lc.k(),
+              ),
+            )
+          }
+          (lc, None)
+        } else {
+          (cent, None)
+        }
     }
     let k = part_cent.k()
     let adim = if part_cent.dim > 0 { part_cent.dim } else { dim }
@@ -391,26 +419,33 @@ pub fn build_segment_slab(
       part_rows.push(Array())
     }
     if k > 0 {
-      for r in 0..<n {
-        let v = docs[start + r].vector
-        let mut best = 0
-        let mut best_d = if euclidean {
-          @core.l2sq_f32(v, 0, part_cent.data, 0, adim)
-        } else {
-          @core.cosine_dist_f32(v, 0, part_cent.data, 0, adim)
-        }
-        for c in 1..<k {
-          let d = if euclidean {
-            @core.l2sq_f32(v, 0, part_cent.data, c * adim, adim)
-          } else {
-            @core.cosine_dist_f32(v, 0, part_cent.data, c * adim, adim)
+      match pre_assign {
+        Some(assigns) =>
+          for r in 0..<n {
+            part_rows[assigns[r]].push(r)
           }
-          if d < best_d {
-            best_d = d
-            best = c
+        None =>
+          for r in 0..<n {
+            let v = docs[start + r].vector
+            let mut best = 0
+            let mut best_d = if euclidean {
+              @core.l2sq_f32(v, 0, part_cent.data, 0, adim)
+            } else {
+              @core.cosine_dist_f32(v, 0, part_cent.data, 0, adim)
+            }
+            for c in 1..<k {
+              let d = if euclidean {
+                @core.l2sq_f32(v, 0, part_cent.data, c * adim, adim)
+              } else {
+                @core.cosine_dist_f32(v, 0, part_cent.data, c * adim, adim)
+              }
+              if d < best_d {
+                best_d = d
+                best = c
+              }
+            }
+            part_rows[best].push(r)
           }
-        }
-        part_rows[best].push(r)
       }
     }
     let (sq8_mins, sq8_scales) = if cfg.vec_storage == VSq8 {
@@ -476,7 +511,7 @@ pub fn build_segment_slab(
   mj.set("max_id", Json::number(max_id.to_double()))
   mj.set("partitions", Json::array(partitions))
   mj.set("format", Json::string("slab_v2"))
-  if cfg.write_fts_bloom {
+  if index_fts && cfg.write_fts_bloom {
     let terms : Array[String] = Array()
     for kv in term_map.iter() {
       terms.push(kv.0)

@@ -16,6 +16,8 @@
 //   SPND_COMPACT_LEASE_TTL_MS  租约 TTL（默认 30000）
 //   SPND_COMPACT_IDLE_MS       空闲轮询间隔（默认 200）
 //   SPND_COMPACT_PREFIX_SEGS   单次合并的前缀段数上限（默认 8）
+//   SPND_COMPACT_THRESHOLD     触发合并的最小段数阈值（默认 8，保持冷查询扇出有界）
+//   SPND_COMPACT_GRACE_MS      被替代对象的 GC 宽限期（默认 GLOBAL_GC_GRACE_MS=60000）
 //   AWS_* / S3_*               s3 后端的 endpoint/bucket/凭据
 
 ///|
@@ -390,6 +392,7 @@ async fn cfg_for_ns(
 
 ///|
 /// 一个 namespace 的合并（CommitConflict 最多重试 3 次，指数退避）。
+/// 若段数远超 `compact_threshold`，连续执行多轮直至段数收敛或无可合并。
 /// 返回 true 表示合并发布成功（或本来就无需合并）。
 async fn compact_one(
   store : MdsBackend,
@@ -397,51 +400,79 @@ async fn compact_one(
   holder : String,
   meta : @meta.MetadClient,
   max_prefix : Int,
+  compact_threshold : Int,
+  grace_ms : UInt64,
 ) -> Bool {
-  let mut attempt = 0
-  while attempt < 3 {
-    attempt += 1
-    let cfg = cfg_for_ns(store, ns) catch {
-      e => {
-        println("[compactd] ns=\{ns} cfg failed: \{err_msg(e)}")
-        return false
-      }
-    }
-    let res = try {
-      Ok(@build.compact_optimistic(store, cfg, max_prefix_segments=max_prefix))
-    } catch {
-      e => Err(e)
-    }
-    match res {
-      Ok(head) =>
-        match head {
-          Some(h) => {
-            println("[compactd] ns=\{ns} compacted -> \{h} (attempt \{attempt})")
-            return true
-          }
-          None => {
-            // 无需合并（段数 <= 1 且无 tombstone，或 CAS 连续冲突）
-            println("[compactd] ns=\{ns} nothing to compact")
-            return true
-          }
-        }
-      Err(e) => {
-        let retryable = match e {
-          @core.CommitConflict(_) => true
-          _ => false
-        }
-        if retryable && attempt < 3 {
-          println("[compactd] ns=\{ns} commit conflict, retrying (\{err_msg(e)})")
-          @async.sleep(attempt * 20)
-        } else {
-          println("[compactd] ns=\{ns} compact failed: \{err_msg(e)}")
+  let mut rounds = 0
+  let mut did_compact = false
+  while rounds < 16 {
+    rounds += 1
+    let mut attempt = 0
+    let mut round_done = false
+    let mut compacted_this_round = false
+    while attempt < 3 {
+      attempt += 1
+      let cfg = cfg_for_ns(store, ns) catch {
+        e => {
+          println("[compactd] ns=\{ns} cfg failed: \{err_msg(e)}")
           return false
         }
       }
+      let res = try {
+        Ok(
+          @build.compact_optimistic(
+            store,
+            cfg,
+            max_prefix_segments=max_prefix,
+            compact_threshold=compact_threshold,
+            grace_ms=grace_ms,
+          ),
+        )
+      } catch {
+        e => Err(e)
+      }
+      match res {
+        Ok(head) =>
+          match head {
+            Some(h) => {
+              println(
+                "[compactd] ns=\{ns} compacted -> \{h} (round \{rounds}, attempt \{attempt})",
+              )
+              did_compact = true
+              compacted_this_round = true
+              round_done = true
+              break
+            }
+            None => {
+              if !did_compact {
+                println("[compactd] ns=\{ns} nothing to compact")
+              }
+              return true
+            }
+          }
+        Err(e) => {
+          let retryable = match e {
+            @core.CommitConflict(_) => true
+            _ => false
+          }
+          if retryable && attempt < 3 {
+            println(
+              "[compactd] ns=\{ns} commit conflict, retrying (\{err_msg(e)})",
+            )
+            @async.sleep(attempt * 20)
+          } else {
+            println("[compactd] ns=\{ns} compact failed: \{err_msg(e)}")
+            return false
+          }
+        }
+      }
+    }
+    if !round_done || !compacted_this_round {
+      return did_compact
     }
   }
   let _ = (holder, meta)
-  false
+  true
 }
 
 ///|
@@ -452,6 +483,8 @@ async fn drain_once(
   holder : String,
   ttl_ms : Int,
   max_prefix : Int,
+  compact_threshold : Int,
+  grace_ms : UInt64,
 ) -> Bool {
   let claimed = (meta.claim_dirty(holder, ttl_ms)) catch {
     e => {
@@ -462,7 +495,15 @@ async fn drain_once(
   match claimed {
     @meta.ClaimResult::Empty => false
     @meta.ClaimResult::Claimed(ns, _epoch) => {
-      let _ = compact_one(store, ns, holder, meta, max_prefix)
+      let _ = compact_one(
+        store,
+        ns,
+        holder,
+        meta,
+        max_prefix,
+        compact_threshold,
+        grace_ms,
+      )
       // 无论成败都释放租约：失败时让别的 compactor 尽快重试，而不是等 TTL 过期。
       let released = (meta.release_lease("compact:\{ns}", holder)) catch {
         e => {
@@ -491,7 +532,13 @@ async fn main {
   )
   let ttl_ms = env_int("SPND_COMPACT_LEASE_TTL_MS", 30000, 1000)
   let idle_ms = env_int("SPND_COMPACT_IDLE_MS", 200, 1)
-  let max_prefix = env_int("SPND_COMPACT_PREFIX_SEGS", 8, 1)
+  let max_prefix = env_int("SPND_COMPACT_PREFIX_SEGS", 8, 2)
+  let compact_threshold = env_int("SPND_COMPACT_THRESHOLD", 8, 1)
+  let grace_ms = env_int(
+    "SPND_COMPACT_GRACE_MS",
+    @build.GLOBAL_GC_GRACE_MS.to_int(),
+    0,
+  ).to_uint64()
   let raw = make_store() catch {
     e => {
       println("compactd: store init failed: \{err_msg(e)}")
@@ -502,13 +549,21 @@ async fn main {
   let store = MdsBackend::new(raw, Some(meta), env_or("SPND_META_PREFIX", ""))
   let oneshot = env_or("SPND_COMPACD_ONESHOT", "0") == "1"
   println(
-    "compactd holder=\{holder} metad=\{meta_url} ttl=\{ttl_ms}ms oneshot=\{oneshot}",
+    "compactd holder=\{holder} metad=\{meta_url} ttl=\{ttl_ms}ms threshold=\{compact_threshold} prefix=\{max_prefix} grace=\{grace_ms}ms oneshot=\{oneshot}",
   )
   if oneshot {
     // 冒烟/单测用：把当前脏队列跑干后退出（不做常驻轮询）。
     let mut processed = 0
     for _ in 0..<64 {
-      if drain_once(store, meta, holder, ttl_ms, max_prefix) {
+      if drain_once(
+          store,
+          meta,
+          holder,
+          ttl_ms,
+          max_prefix,
+          compact_threshold,
+          grace_ms,
+        ) {
         processed += 1
       } else {
         break
@@ -518,7 +573,15 @@ async fn main {
     return
   }
   for ;; {
-    let did_work = drain_once(store, meta, holder, ttl_ms, max_prefix)
+    let did_work = drain_once(
+      store,
+      meta,
+      holder,
+      ttl_ms,
+      max_prefix,
+      compact_threshold,
+      grace_ms,
+    )
     if !did_work {
       @async.sleep(idle_ms)
     }

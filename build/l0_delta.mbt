@@ -576,21 +576,84 @@ fn prune_tombstones(
 }
 
 ///|
+/// Size-tiered prefix selection: returns `(start_idx, end_idx)` (half-open
+/// `[start, end)`) of segments to compact.
+///
+/// Prefers contiguous runs of >= 2 small L0 segments before touching larger
+/// L1/L2 segments, so large base segments are not needlessly rewritten.
+/// Falls back across progressively larger size tiers (4x per tier) until a
+/// run of >= 2 segments is found, guaranteeing segment count decreases.
+pub fn select_compaction_prefix(
+  segments : Array[@format.SegmentMeta],
+  max_prefix : Int,
+) -> (Int, Int) {
+  let n = segments.length()
+  if n == 0 {
+    return (0, 0)
+  }
+  if n == 1 {
+    return (0, 1)
+  }
+  let limit = if max_prefix > 0 && max_prefix < n { max_prefix } else { n }
+  if limit < 2 {
+    return (0, limit)
+  }
+  let mut min_rows = segments[0].row_count
+  let mut max_rows = segments[0].row_count
+  for s in segments {
+    if s.row_count < min_rows {
+      min_rows = s.row_count
+    }
+    if s.row_count > max_rows {
+      max_rows = s.row_count
+    }
+  }
+  let base = if min_rows > 0 { min_rows.to_int64() } else { 1L }
+  let max_r = if max_rows > 0 { max_rows.to_int64() } else { 1L }
+  let mut cap = base * 2L
+  for _ in 0..<32 {
+    let mut i = 0
+    while i < n {
+      if segments[i].row_count.to_int64() <= cap {
+        let start = i
+        while i < n && segments[i].row_count.to_int64() <= cap {
+          i += 1
+        }
+        let len = i - start
+        if len >= 2 {
+          let end = if len > limit { start + limit } else { i }
+          return (start, end)
+        }
+      } else {
+        i += 1
+      }
+    }
+    if cap >= max_r {
+      break
+    }
+    cap = cap * 2L
+  }
+  (0, limit)
+}
+
+///|
 /// 无阻塞乐观 Rebase Compaction：
-/// 1. 拍起始快照 `M_start`，取前缀段集合（默认前 8 段）；
-/// 2. 段数 ≤ 1 且 `M_start.deleted` 为空 ⇒ `None`（无可合并）；
-/// 3. 把前缀段的存活行合并成 **1 个** SlabV2 单文件段并上传（`global_vec_parts`
+/// 1. 拍起始快照 `M_start`，用 `select_compaction_prefix` 选出待合并的同层级段切片；
+/// 2. 段数 <= `compact_threshold`（且无待物理化墓碑或 threshold > 1）⇒ `None`；
+/// 3. 把选中段的存活行合并成 **1 个** SlabV2 单文件段并上传（`global_vec_parts`
 ///    时同时写新的全量 global IVF packs）；
-/// 4. **乐观 rebase 发布**：重读当前 head `M_curr`，把不在 prefix 里的并发新段
-///    `tail_new_segs` 拼在合并段之后，墓碑只保留 tail 段范围内的；CAS 发布
-///    `M_next`。冲突则重读 `M_curr` 重新拼 manifest JSON 重试（最多 5 次），
-///    **绝不重传已上传的合并段**，也不会丢并发新写。
+/// 4. **乐观 rebase 发布**：重读当前 head `M_curr`，保留未被合并的段与并发新段，
+///    将合并段插回原层级位置；墓碑只保留未合并段范围内的；CAS 发布 `M_next`。
+///    冲突则重读 `M_curr` 重新拼 manifest JSON 重试（最多 5 次），**绝不重传已上传
+///    的合并段**，也不会丢并发新写。
 ///
 /// 返回新 manifest id；无需合并或 5 次 CAS 全部冲突时返回 None。
 pub async fn[S : @store.ObjectStore] compact_optimistic(
   store : S,
   cfg : BuildConfig,
   max_prefix_segments? : Int = 8,
+  compact_threshold? : Int = 1,
+  grace_ms? : UInt64 = GLOBAL_GC_GRACE_MS,
 ) -> String? {
   let ns = cfg.ns
   let meta0 = match read_namespace(store, ns) {
@@ -601,22 +664,22 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
     return None
   }
   let m_start = load_manifest(store, ns, meta0.head_manifest)
-  if m_start.segments.length() <= 1 && m_start.deleted.is_empty() {
+  let threshold = if compact_threshold < 1 { 1 } else { compact_threshold }
+  if m_start.segments.length() <= threshold &&
+    (threshold > 1 || m_start.deleted.is_empty()) {
+    if store.head_version(gc_pending_key(ns)) is Some(_) {
+      gc_superseded_grace(store, ns, m_start, [], grace_ms)
+    }
     return None
   }
-  // 前缀段集合：manifest 顺序的前 N 段
-  let maxp = if max_prefix_segments > 0 {
-    max_prefix_segments
-  } else {
-    m_start.segments.length()
-  }
+  // 分层前缀选择：优先合并同层级的小 L0 段，跳过大的 L1/L2 段
+  let (sel_start, sel_end) = select_compaction_prefix(
+    m_start.segments,
+    max_prefix_segments,
+  )
   let in_prefix : Map[String, Bool] = Map([])
-  let mut taken = 0
-  for s in m_start.segments {
-    if taken < maxp {
-      in_prefix.set(s.id, true)
-      taken += 1
-    }
+  for i in sel_start..<sel_end {
+    in_prefix.set(m_start.segments[i].id, true)
   }
   // 读前缀段的存活行（兼容传统多文件段与单文件 slab 段）
   let tomb : Set[UInt64] = Set([])
@@ -696,24 +759,32 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
       return result
     }
     let m_curr = load_manifest(store, ns, meta_curr.head_manifest)
-    // 并发新增 tail 段：不在 prefix、也不是本次的合并段
-    let tails : Array[@format.SegmentMeta] = Array()
+    // 并发新增 tail 段与未合并段：不在 prefix、也不是本次的合并段
+    let next_segs : Array[@format.SegmentMeta] = Array()
+    let uncompacted : Array[@format.SegmentMeta] = Array()
+    let mut inserted_merged = false
     for s in m_curr.segments {
       if in_prefix.contains(s.id) || s.id == merged_id {
+        if !inserted_merged {
+          match merged_seg {
+            Some(ms) => next_segs.push(ms)
+            None => ()
+          }
+          inserted_merged = true
+        }
         continue
       }
-      tails.push(s)
+      next_segs.push(s)
+      uncompacted.push(s)
     }
-    let next_segs : Array[@format.SegmentMeta] = Array()
-    match merged_seg {
-      Some(s) => next_segs.push(s)
-      None => ()
+    if !inserted_merged {
+      match merged_seg {
+        Some(ms) => next_segs.push(ms)
+        None => ()
+      }
     }
-    for t in tails {
-      next_segs.push(t)
-    }
-    // 墓碑：只保留 tail 段范围内的（prefix 的已经被物理化）
-    let deleted_next = prune_tombstones(m_curr.deleted, tails)
+    // 墓碑：只保留未合并段范围内的（prefix 的已经被物理化）
+    let deleted_next = prune_tombstones(m_curr.deleted, uncompacted)
     let mut deleted_roar : String? = None
     let mut tomb_write : (String, Bytes)? = None
     if !deleted_next.is_empty() {
@@ -776,24 +847,26 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
         (Map([]), gdim)
       }
       let seg_docs : Array[Array[@core.Doc]] = Array(capacity=next_segs.length())
-      match merged_seg {
-        Some(_) => seg_docs.push(live)
-        None => ()
-      }
-      for t in tails {
-        // tvecs 以 m_curr.segments 的下标为键（tail 在 m_curr 里的真实位置）
-        let mut idx = -1
-        for si in 0..<m_curr.segments.length() {
-          if m_curr.segments[si].id == t.id {
-            idx = si
-          }
-        }
-        let pre : Array[Float]? = if curr_has_global && t.row_count > 0 && idx >= 0 {
-          tvecs.get(idx)
+      for ns_seg in next_segs {
+        if ns_seg.id == merged_id {
+          seg_docs.push(live)
         } else {
-          None
+          // tvecs 以 m_curr.segments 的下标为键（未合并段在 m_curr 里的真实位置）
+          let mut idx = -1
+          for si in 0..<m_curr.segments.length() {
+            if m_curr.segments[si].id == ns_seg.id {
+              idx = si
+            }
+          }
+          let pre : Array[Float]? = if curr_has_global &&
+            ns_seg.row_count > 0 &&
+            idx >= 0 {
+            tvecs.get(idx)
+          } else {
+            None
+          }
+          seg_docs.push(load_segment_docs(store, ns, ns_seg, pre, tdim))
         }
-        seg_docs.push(load_segment_docs(store, ns, t, pre, tdim))
       }
       let _ = write_global_base_from_segs(
         store, cfg, ns, cent, new_id, next_segs, seg_docs,
@@ -821,6 +894,15 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
         }
       }
       superseded.push(manifest_key(ns, m_curr.id))
+      let m_prefix = "\{ns}/_manifest/"
+      for k in store.list(m_prefix) {
+        if k.has_prefix(m_prefix) && k.has_suffix(".json") {
+          let fname = k[m_prefix.length():k.length() - 5].to_owned()
+          if fname != new_id && fname <= m_curr.id {
+            superseded.push(k)
+          }
+        }
+      }
       match m_curr.deleted_roar {
         Some(old_tid) =>
           if Some(old_tid) != deleted_roar {
@@ -828,12 +910,21 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
           }
         None => ()
       }
+      let t_prefix = "\{ns}/_tombstones/"
+      for k in store.list(t_prefix) {
+        if k.has_prefix(t_prefix) && k.has_suffix(".roar") {
+          let fname = k[t_prefix.length():k.length() - 5].to_owned()
+          if Some(fname) != deleted_roar && fname <= m_curr.id {
+            superseded.push(k)
+          }
+        }
+      }
       gc_superseded_grace(
         store,
         ns,
         manifest,
         superseded,
-        GLOBAL_GC_GRACE_MS,
+        grace_ms,
       )
       @store.gc_heads(store, ns, new_id)
     }

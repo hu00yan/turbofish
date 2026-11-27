@@ -1058,6 +1058,7 @@ async fn[S : @store.ObjectStore] bm25_prewarm_columns(
   n : Namespace[S],
   terms : Array[String],
   filter : Filter?,
+  use_wand : Bool,
 ) -> Unit {
   prewarm_seg_metas(n)
   let nseg = n.manifest.segments.length()
@@ -1110,16 +1111,18 @@ async fn[S : @store.ObjectStore] bm25_prewarm_columns(
       dir_cs[i].dir = Some(@format.decode_fts_dir(bs))
     }
   }
-  // 2) 批量读取 doc_len.bin（仅确实有命中 term 且缓存 miss 的段）。
-  let dl_cs : Array[CachedSeg] = Array()
-  let dl_ids : Array[String] = Array()
+  // 2) 批量读取 doc_len.bin 与 blockmax.bin（仅确实有命中 term 且缓存 miss 的段，
+  //    合并进同一次 seg_read_components_many 调用，避免逐段串行 await）。
+  let reqs : Array[(String, CachedSeg, String)] = Array()
+  let req_kind : Array[Int] = Array() // 0 = doc_len, 1 = blockmax
+  let req_cs : Array[CachedSeg] = Array()
   for si in 0..<nseg {
     let seg = n.manifest.segments[si]
     let cs = match n.cache.get(seg.id) {
       Some(c) => c
       None => raise @core.Corrupt("bm25_prewarm: missing seg cache")
     }
-    if !seg_may_match(cs, filter) || cs.doc_len is Some(_) {
+    if !seg_may_match(cs, filter) {
       continue
     }
     let entries = match cs.dir {
@@ -1136,28 +1139,42 @@ async fn[S : @store.ObjectStore] bm25_prewarm_columns(
     if !matched {
       continue
     }
-    dl_cs.push(cs)
-    dl_ids.push(seg.id)
-  }
-  if !dl_cs.is_empty() {
-    let reqs : Array[(String, CachedSeg, String)] = Array(
-      capacity=dl_cs.length(),
-    )
-    for i in 0..<dl_cs.length() {
-      reqs.push((dl_ids[i], dl_cs[i], "fts/doc_len.bin"))
+    if cs.doc_len is None {
+      reqs.push((seg.id, cs, "fts/doc_len.bin"))
+      req_kind.push(0)
+      req_cs.push(cs)
     }
+    if use_wand && !cs.blockmax_tried {
+      reqs.push((seg.id, cs, "fts/blockmax.bin"))
+      req_kind.push(1)
+      req_cs.push(cs)
+    }
+  }
+  if !reqs.is_empty() {
     let results = seg_read_components_many(n, reqs)
-    for i in 0..<dl_cs.length() {
-      let key = seg_legacy_key(n.ns, dl_ids[i], "fts/doc_len.bin")
-      let bs = match results[i] {
-        Some(b) => b
-        None => raise @core.NotFound(key)
+    for i in 0..<reqs.length() {
+      let cs = req_cs[i]
+      if req_kind[i] == 0 {
+        let key = seg_legacy_key(n.ns, reqs[i].0, "fts/doc_len.bin")
+        let bs = match results[i] {
+          Some(b) => b
+          None => raise @core.NotFound(key)
+        }
+        let a = match @format.decode_col(bs) {
+          @format.ColU32(x) => x
+          _ => raise @core.Corrupt("doc_len column dtype is not u32")
+        }
+        cs.doc_len = Some(a)
+      } else {
+        cs.blockmax_tried = true
+        match results[i] {
+          Some(bs) => {
+            cs.blockmax_size = @core.read_u32_le(bs, 12).reinterpret_as_int()
+            cs.blockmax = Some(@format.decode_blockmax(bs))
+          }
+          None => ()
+        }
       }
-      let a = match @format.decode_col(bs) {
-        @format.ColU32(x) => x
-        _ => raise @core.Corrupt("doc_len column dtype is not u32")
-      }
-      dl_cs[i].doc_len = Some(a)
     }
   }
 }
@@ -1184,7 +1201,7 @@ async fn[S : @store.ObjectStore] bm25_search_impl(
   if terms.is_empty() || k <= 0 {
     return []
   }
-  bm25_prewarm_columns(n, terms, filter)
+  bm25_prewarm_columns(n, terms, filter, use_wand)
   let tomb = tombstones_of(n)
   let cands : Array[(Int, Int, Double)] = Array()
   for si in 0..<n.manifest.segments.length() {

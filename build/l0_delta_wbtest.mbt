@@ -601,3 +601,166 @@ async test "l0 slab: id, ts, fts/doc_len compressed while fts/postings remains u
   assert_eq(loaded[63].ts, 1700000000L + 63L * 5L)
   assert_eq(loaded[63].text, docs[63].text)
 }
+
+///|
+fn mk_dummy_seg(id : String, row_count : Int) -> @format.SegmentMeta {
+  {
+    id,
+    row_count,
+    min_id: 1UL,
+    max_id: row_count.to_uint64(),
+    doc_len_sum: row_count * 4,
+    size_bytes: row_count * 64,
+    routing_centroid: None,
+  }
+}
+
+///|
+test "select_compaction_prefix: skips large L1/L2 and merges L0 runs" {
+  // 10 L0 segments -> [0, 8)
+  let all_l0 : Array[@format.SegmentMeta] = Array()
+  for i in 0..<10 {
+    all_l0.push(mk_dummy_seg("s-\{i}", 100))
+  }
+  assert_eq(select_compaction_prefix(all_l0, 8), (0, 8))
+
+  // L1 (800) + 5 L0 (100) -> skips L1, selects [1, 6)
+  let l1_then_l0 : Array[@format.SegmentMeta] = [
+    mk_dummy_seg("l1-0", 800),
+    mk_dummy_seg("l0-1", 100),
+    mk_dummy_seg("l0-2", 100),
+    mk_dummy_seg("l0-3", 100),
+    mk_dummy_seg("l0-4", 100),
+    mk_dummy_seg("l0-5", 100),
+  ]
+  assert_eq(select_compaction_prefix(l1_then_l0, 4), (1, 5))
+
+  // L2 (6400) + L1 (800) + 3 L0 (100) -> selects [2, 5)
+  let tiered : Array[@format.SegmentMeta] = [
+    mk_dummy_seg("l2-0", 6400),
+    mk_dummy_seg("l1-0", 800),
+    mk_dummy_seg("l0-1", 100),
+    mk_dummy_seg("l0-2", 100),
+    mk_dummy_seg("l0-3", 100),
+  ]
+  assert_eq(select_compaction_prefix(tiered, 8), (2, 5))
+
+  // 4 L1 (800) + 1 isolated L0 (100) -> promotes L1s together with trailing L0
+  let l1_promote : Array[@format.SegmentMeta] = [
+    mk_dummy_seg("l1-0", 800),
+    mk_dummy_seg("l1-1", 800),
+    mk_dummy_seg("l1-2", 800),
+    mk_dummy_seg("l1-3", 800),
+    mk_dummy_seg("l0-0", 100),
+  ]
+  assert_eq(select_compaction_prefix(l1_promote, 8), (0, 5))
+}
+
+///|
+async test "l0 slab: tiered compaction preserves L1, merges L0, updates routing_centroid, and GCs superseded" {
+  let mem = @store.MemStore::new()
+  let cfg = {
+    ..BuildConfig::single_copy("l0tier"),
+    segment_rows: 32,
+    nlist: 2,
+    use_f16: false,
+    vector_dim: 4,
+  }
+  // Ingest 10 small L0 segments (4 docs each = 40 docs), with a delete on doc 2
+  let mut first_mid = ""
+  let seg_ids : Array[String] = Array()
+  for b in 0..<10 {
+    let base_id = (b * 10 + 1).to_uint64()
+    let dels : Array[UInt64] = if b == 5 { [2UL] } else { [] }
+    let mid = ingest_l0_slab(mem, cfg, mkdocs(4, 4, base_id, (b + 1).reinterpret_as_uint()), dels)
+    if b == 0 {
+      first_mid = mid
+    }
+    let m = load_manifest(mem, "l0tier", mid)
+    seg_ids.push(m.segments[m.segments.length() - 1].id)
+  }
+  let m_pre = head_manifest_of(mem, "l0tier")
+  assert_eq(m_pre.segments.length(), 10)
+  // Below compact_threshold=10 -> no compaction
+  assert_eq(
+    compact_optimistic(
+      mem,
+      cfg,
+      max_prefix_segments=4,
+      compact_threshold=10,
+      grace_ms=0UL,
+    ),
+    None,
+  )
+  // Compact with compact_threshold=8, max_prefix_segments=4, grace_ms=60000 (deferred GC)
+  let mid1 = compact_optimistic(
+    mem,
+    cfg,
+    max_prefix_segments=4,
+    compact_threshold=8,
+    grace_ms=60000UL,
+  ).unwrap()
+  let m1 = load_manifest(mem, "l0tier", mid1)
+  // 10 segments -> 4 merged into 1 L1 (15 live rows because doc 2 was deleted) + 6 L0 = 7 segments
+  assert_eq(m1.segments.length(), 7)
+  let l1_seg = m1.segments[0]
+  assert_eq(l1_seg.row_count, 15)
+  assert_eq(l1_seg.routing_centroid is Some(_), true)
+  // Local adaptive IVF embedded in L1 slab
+  let l1_idx = read_slab_index(mem, "l0tier", l1_seg.id, l1_seg.size_bytes)
+  assert_eq(l1_idx.has("vec/centroids"), true)
+  // With non-zero grace, superseded objects are pending in _gc/pending.json and not yet deleted
+  assert_eq(mem.get("l0tier/_gc/pending.json") is Some(_), true)
+  assert_eq(mem.get(segment_slab_key("l0tier", seg_ids[0])) is Some(_), true)
+  // _heads/ older than mid1 were GC'd
+  assert_eq(mem.list("l0tier/_heads/").length(), 1)
+
+  // Ingest 3 more L0 segments -> total 10 segments: [L1(15), L0(4) x 9]
+  for b in 10..<13 {
+    let base_id = (b * 10 + 1).to_uint64()
+    let _ = ingest_l0_slab(mem, cfg, mkdocs(4, 4, base_id, (b + 1).reinterpret_as_uint()), [])
+  }
+  let m_before_tier2 = head_manifest_of(mem, "l0tier")
+  assert_eq(m_before_tier2.segments.length(), 10)
+  let old_roar_id = m_before_tier2.deleted_roar
+
+  // Second compaction with grace_ms=0UL: should skip L1 at index 0 and merge 4 L0s [1..5)
+  let mid2 = compact_optimistic(
+    mem,
+    cfg,
+    max_prefix_segments=4,
+    compact_threshold=8,
+    grace_ms=0UL,
+  ).unwrap()
+  let m2 = load_manifest(mem, "l0tier", mid2)
+  // 10 - 4 + 1 = 7 segments; L1 at index 0 is untouched!
+  assert_eq(m2.segments.length(), 7)
+  assert_eq(m2.segments[0].id, l1_seg.id)
+  assert_eq(m2.segments[0].row_count, 15)
+  // Newly merged L1 at index 1 has 16 rows + routing_centroid
+  assert_eq(m2.segments[1].row_count, 16)
+  assert_eq(m2.segments[1].routing_centroid is Some(_), true)
+  // All 51 live docs (13 * 4 - 1 deleted) and vectors are preserved
+  let live = visible_ids(mem, "l0tier", m2)
+  assert_eq(live.length(), 51)
+  assert_eq(has_id(live, 2UL), false)
+  assert_eq(has_id(live, 1UL), true)
+  assert_eq(has_id(live, 124UL), true)
+  let docs_l1_new = load_segment_docs(mem, "l0tier", m2.segments[1], None, 4)
+  assert_eq(docs_l1_new.length(), 16)
+  assert_eq(docs_l1_new[0].vector.length(), 4)
+  // Superseded objects (slabs, old manifests, old tombstones, pending.json) are deleted after grace=0
+  assert_eq(mem.get("l0tier/_gc/pending.json"), None)
+  assert_eq(mem.get(segment_slab_key("l0tier", seg_ids[0])), None)
+  assert_eq(mem.get(segment_slab_key("l0tier", seg_ids[4])), None)
+  assert_eq(mem.get(manifest_key("l0tier", first_mid)), None)
+  assert_eq(mem.get(manifest_key("l0tier", mid1)), None)
+  match old_roar_id {
+    Some(tid) =>
+      if m2.deleted_roar != Some(tid) {
+        assert_eq(mem.get(tombstone_key("l0tier", tid)), None)
+      }
+    None => ()
+  }
+  assert_eq(mem.list("l0tier/_heads/").length(), 1)
+}

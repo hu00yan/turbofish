@@ -3633,66 +3633,13 @@ async fn execute_aggregate_json(
     reconcile_head_with_metad(store, ns, state)
   }
   let n = state.get_query_ns(store, ns)
-  let tomb = @query.tombstones_of(n)
-  let allowed_set : Set[UInt64]? = match filter {
-    Some(f) => {
-      let ids = @query.matching_ids(n, f)
-      let s : Set[UInt64] = Set([])
-      for id in ids {
-        s.add(id)
-      }
-      Some(s)
-    }
-    None => None
+  let specs : Array[@query.AggregateSpec] = match group_by {
+    Some(gb) => [@query.Count, @query.GroupBy(gb)]
+    None => [@query.Count]
   }
-  let mut total = 0
-  let groups : Map[String, Int] = Map([])
-  let seen_ids : Set[UInt64] = Set([])
-  let mut s_idx = n.manifest.segments.length() - 1
-  while s_idx >= 0 {
-    let seg = n.manifest.segments[s_idx]
-    let sc_opt = match seg_cache.get(seg.id) {
-      Some(sc) => Some(sc)
-      None => (load_segment_cache(store, ns, seg)) catch { _ => None }
-    }
-    match sc_opt {
-      Some(sc) =>
-        for i in 0..<sc.ids.length() {
-          let id = sc.ids[i]
-          if tomb.contains(id) || seen_ids.contains(id) {
-            continue
-          }
-          let ok = match allowed_set {
-            Some(s) => s.contains(id)
-            None => true
-          }
-          if !ok {
-            continue
-          }
-          seen_ids.add(id)
-          total += 1
-          match group_by {
-            Some(gb) => {
-              let key = if gb == "category" {
-                if i < sc.cats.length() { sc.cats[i] } else { "" }
-              } else if i < sc.pubs.length() && !sc.pubs[i] {
-                "false"
-              } else {
-                "true"
-              }
-              let prev = match groups.get(key) {
-                Some(c) => c
-                None => 0
-              }
-              groups.set(key, prev + 1)
-            }
-            None => ()
-          }
-        }
-      None => ()
-    }
-    s_idx -= 1
-  }
+  let agg = @query.aggregate_docs(n, filter, specs)
+  let total = agg.count
+  let groups = agg.groups
   let groups_json : Map[String, Json] = Map([])
   for k, v in groups {
     groups_json.set(k, Json::number(v.to_double()))

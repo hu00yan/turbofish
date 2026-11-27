@@ -141,11 +141,22 @@ async fn[S : @store.ObjectStore] init_namespace(
   }
   let key = ns_meta_key(cfg.ns)
   let bs = json_bytes(meta.to_json())
-  if !store.put_if_match(key, None, bs) {
+  let cas_ok = try {
+    store.put_if_match(key, None, bs)
+  } catch {
+    _ => {
+      @store.set_cas_fallback(cfg.ns, true)
+      false
+    }
+  }
+  if !cas_ok {
     match store.get(key) {
       Some(_) =>
         raise @core.CommitConflict("namespace already exists: \{cfg.ns}")
-      None => store.put(key, bs) // 不支持条件创建 → 单写者 fallback
+      None => {
+        @store.set_cas_fallback(cfg.ns, true)
+        store.put(key, bs) // 不支持条件创建 → 单写者 fallback
+      }
     }
   }
   store.put(schema_key(cfg.ns), @format.demo_schema_json())
@@ -202,13 +213,110 @@ async fn[S : @store.ObjectStore] manifest_is_ancestor(
 }
 
 ///|
-/// 带显式 expected 的 append-only head 发布（并发竞争测试入口）。
+/// Fast single-CAS head publish on `_head_ptr` (1 PUT, 0 LISTs).
+/// Returns `true` if published via CAS, `false` if the store does not support
+/// conditional `put_if_match` (or `_head_ptr` is absent on a non-initial commit)
+/// and the caller should fall back to `_heads/` + `LIST`.
+/// Raises `@core.CommitConflict` on a true concurrent CAS conflict.
+async fn[S : @store.ObjectStore] try_publish_head_cas(
+  store : S,
+  ns : String,
+  expected_head : String,
+  new_head : String,
+) -> Bool {
+  if @store.is_cas_fallback(ns) {
+    return false
+  }
+  let ptr_key = @store.head_pointer_key(ns)
+  let payload = @utf8.encode(new_head)
+  if expected_head == "" {
+    // Initial commit: If-None-Match: * (1 PUT, 0 GETs, 0 LISTs).
+    let (ok, errored) = try {
+      (store.put_if_match(ptr_key, None, payload), false)
+    } catch {
+      _ => (false, true)
+    }
+    if ok {
+      return true
+    }
+    if errored {
+      @store.set_cas_fallback(ns, true)
+      return false
+    }
+    match @store.read_head_pointer(store, ns) {
+      Some(cur) =>
+        raise @core.CommitConflict("head moved: \{expected_head} -> \{cur}")
+      None => {
+        // put_if_match(None) returned false even though key does not exist -> unsupported
+        @store.set_cas_fallback(ns, true)
+        return false
+      }
+    }
+  }
+  // Subsequent commit: read _head_ptr + head_version, then CAS put_if_match.
+  match @store.read_head_pointer(store, ns) {
+    None => false
+    Some(cur_ptr) => {
+      if cur_ptr != expected_head {
+        raise @core.CommitConflict("head moved: \{expected_head} -> \{cur_ptr}")
+      }
+      match store.head_version(ptr_key) {
+        None => {
+          @store.set_cas_fallback(ns, true)
+          false
+        }
+        Some(ver) => {
+          let (ok, errored) = try {
+            (store.put_if_match(ptr_key, Some(ver), payload), false)
+          } catch {
+            _ => (false, true)
+          }
+          if ok {
+            return true
+          }
+          if errored {
+            @store.set_cas_fallback(ns, true)
+            return false
+          }
+          // Distinguish true CAS conflict (version changed) from unsupported (version unchanged).
+          match store.head_version(ptr_key) {
+            Some(v2) =>
+              if v2 == ver {
+                @store.set_cas_fallback(ns, true)
+                false
+              } else {
+                let cur = match @store.read_head_pointer(store, ns) {
+                  Some(p) => p
+                  None => ""
+                }
+                raise @core.CommitConflict(
+                  "head moved: \{expected_head} -> \{cur}",
+                )
+              }
+            None =>
+              raise @core.CommitConflict(
+                "head moved: \{expected_head} -> deleted",
+              )
+          }
+        }
+      }
+    }
+  }
+}
+
+///|
+/// 带显式 expected 的 dual-path head 发布（优先单次 CAS `_head_ptr`，
+/// 不支持条件写时自动探测回退到 append-only `_heads/` + `LIST`）。
 async fn[S : @store.ObjectStore] publish_head_expect(
   store : S,
   ns : String,
   expected_head : String,
   new_head : String,
 ) -> Unit {
+  if try_publish_head_cas(store, ns, expected_head, new_head) {
+    return
+  }
+  // Fallback path: append-only `_heads/{manifest_id}` + `LIST _heads/` + `PUT _head_ptr`.
   // legacy namespace 只有 namespace.json.head_manifest、没有 `_heads/` 记录：
   // 必须用 expected_head 作为 fallback，否则旧数据永远 CommitConflict（P0-3）。
   let cur = @store.read_head(store, ns, expected_head)

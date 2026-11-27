@@ -98,16 +98,67 @@ pub async fn[S : ObjectStore] read_head_state(
 }
 
 ///|
+/// Per-namespace CAS fallback capability flag: recorded when `put_if_match` is
+/// rejected as unsupported (e.g. 501/400 on legacy MinIO) so subsequent
+/// publishes skip the CAS probe and go straight to `_heads/` + `LIST`.
+let cas_fallback_ns : Map[String, Bool] = Map([])
+
+///|
+pub fn is_cas_fallback(ns : String) -> Bool {
+  match cas_fallback_ns.get(ns) {
+    Some(v) => v
+    None => false
+  }
+}
+
+///|
+pub fn set_cas_fallback(ns : String, fallback : Bool) -> Unit {
+  if fallback {
+    cas_fallback_ns.set(ns, true)
+  } else {
+    cas_fallback_ns.remove(ns)
+  }
+}
+
+///|
 /// 列举 `_heads/` 取最大 id；优先用 1 次 GET 探测 `_head_ptr`（0 LIST），
-/// 缺失时回退到列举 `_heads/` 或 fallback。
+/// 缺失或已触发 fallback 时回退/合并 `_heads/` 与 `_head_ptr`。
 pub async fn[S : ObjectStore] read_head(
   store : S,
   ns : String,
   fallback : String,
 ) -> String {
+  if is_cas_fallback(ns) {
+    return resolve_head(store, ns, fallback)
+  }
   match read_head_pointer(store, ns) {
     Some(ptr) => if ptr != "" { ptr } else { fallback }
     None => read_head_state(store, ns, fallback).0
+  }
+}
+
+///|
+/// 合并 `_head_ptr` 与 `_heads/`：两者都存在时取字典序较大者；
+/// 仅有一方存在时直接返回该方；均缺失返回 `fallback`。
+pub async fn[S : ObjectStore] resolve_head(
+  store : S,
+  ns : String,
+  fallback : String,
+) -> String {
+  let ptr = read_head_pointer(store, ns)
+  let (log_head, _) = read_head_state(store, ns, "")
+  match (ptr, log_head) {
+    (Some(p), "") => if p != "" { p } else { fallback }
+    (Some(p), l) =>
+      if p == "" {
+        l
+      } else if id_compare(p, l) >= 0 {
+        p
+      } else {
+        l
+      }
+    (None, "") => fallback
+    (None, l) => l
   }
 }
 
@@ -121,7 +172,12 @@ pub async fn[S : ObjectStore] write_head(
 ) -> Unit {
   let key = head_key(ns, manifest_id)
   let payload = b""
-  if !store.put_if_match(key, None, payload) {
+  let ok = try {
+    store.put_if_match(key, None, payload)
+  } catch {
+    _ => false
+  }
+  if !ok {
     match store.get(key) {
       Some(_) => ()
       None => store.put(key, payload)

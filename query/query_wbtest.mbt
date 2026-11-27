@@ -1578,3 +1578,114 @@ test "simd score_f32_batch matches scalar vec_score_of across metrics" {
     }
   }
 }
+
+///|
+async test "rich filters: In, NotIn, Neq, Glob, And, Or, Not" {
+  let s = make_test_store([])
+  let n = open(s, "test")
+  // test store docs:
+  //   id1: cat="a", ts=100, pub=true,  text="the quick brown fox"
+  //   id2: cat="b", ts=200, pub=false, text="the lazy dog sleeps"
+  //   id3: cat="a", ts=300, pub=true,  text="fox and fox run"
+  //   id4: cat="c", ts=400, pub=false, text="猫追狗"
+  //   id5: cat="a", ts=500, pub=true,  text="the fox"
+  //   id6: cat="c", ts=600, pub=false, text="狗 追 猫"
+
+  // In
+  let p_in = eval_pushdown_filter(n, In("category", [S("a"), S("c")]))
+  assert_eq(p_in.total_matched, 5)
+  assert_eq(p_in.contains_id(2UL), false)
+
+  // NotIn
+  let p_notin = eval_pushdown_filter(n, NotIn("category", [S("a"), S("c")]))
+  assert_eq(p_notin.total_matched, 1)
+  assert_eq(p_notin.contains_id(2UL), true)
+
+  // Neq
+  let p_neq = eval_pushdown_filter(n, Neq("category", S("a")))
+  assert_eq(p_neq.total_matched, 3)
+  assert_eq(p_neq.contains_id(1UL), false)
+  assert_eq(p_neq.contains_id(2UL), true)
+  assert_eq(p_neq.contains_id(4UL), true)
+  assert_eq(p_neq.contains_id(6UL), true)
+
+  // Glob (* and ?)
+  let p_glob1 = eval_pushdown_filter(n, Glob("text", "*fox*"))
+  assert_eq(p_glob1.total_matched, 3) // id1, id3, id5
+  assert_eq(p_glob1.contains_id(1UL), true)
+  assert_eq(p_glob1.contains_id(3UL), true)
+  assert_eq(p_glob1.contains_id(5UL), true)
+
+  let p_glob2 = eval_pushdown_filter(n, Glob("text", "the ???"))
+  assert_eq(p_glob2.total_matched, 1) // id5 ("the fox")
+  assert_eq(p_glob2.contains_id(5UL), true)
+
+  // Nested And / Or / Not
+  let complex_f = And([
+    Or([Eq("category", S("a")), Eq("category", S("b"))]),
+    Not(Eq("public", B(false))),
+    Gt("ts", I(150L)),
+  ])
+  let p_complex = eval_pushdown_filter(n, complex_f)
+  assert_eq(p_complex.total_matched, 2) // id3 (ts=300,a,true), id5 (ts=500,a,true)
+  assert_eq(p_complex.contains_id(3UL), true)
+  assert_eq(p_complex.contains_id(5UL), true)
+}
+
+///|
+async test "aggregate_docs: Count, SumTs, GroupBy category and public" {
+  let s = make_test_store([2UL]) // id2 is deleted via tombstone
+  let n = open(s, "test")
+
+  // Surviving docs: id1(a,100,T), id3(a,300,T), id4(c,400,F), id5(a,500,T), id6(c,600,F)
+  let res_cat = aggregate_docs(n, None, [Count, SumTs, GroupBy("category")])
+  assert_eq(res_cat.count, 5)
+  assert_eq(approx(res_cat.sum_ts, 1900.0, 1.0e-9), true)
+  assert_eq(res_cat.groups.get("a"), Some(3))
+  assert_eq(res_cat.groups.get("c"), Some(2))
+  assert_eq(res_cat.groups.get("b"), None)
+
+  // With filter + GroupBy("public")
+  let res_pub = aggregate_docs(
+    n,
+    Some(Gte("ts", I(300L))),
+    [Count, SumTs, GroupBy("public")],
+  )
+  // Matching >=300: id3(300,T), id4(400,F), id5(500,T), id6(600,F) -> sum=1800
+  assert_eq(res_pub.count, 4)
+  assert_eq(approx(res_pub.sum_ts, 1800.0, 1.0e-9), true)
+  assert_eq(res_pub.groups.get("true"), Some(2))
+  assert_eq(res_pub.groups.get("false"), Some(2))
+}
+
+///|
+async test "multi_query_rrf fuses BM25 and vector sub-queries" {
+  let s = make_test_store([])
+  let n = open(s, "test")
+
+  let sub_queries : Array[SubQuery] = [
+    {
+      query_text: "fox",
+      query_vec: [],
+      nprobe: 1,
+      filter: None,
+      weight: 1.0,
+    },
+    {
+      query_text: "",
+      query_vec: [10.0, 0.0],
+      nprobe: 2,
+      filter: None,
+      weight: 1.0,
+    },
+  ]
+  let r = multi_query_rrf(n, sub_queries, 4, 60.0)
+  // Same as hybrid_search(n, "fox", [10.0, 0.0], 4, 2, None):
+  // bm25: id3=1, id5=2, id1=3; vec: id1=1, id2=2, id5=3, id3=4
+  // RRF: id1=1/63+1/61, id3=1/61+1/64, id5=1/62+1/63, id2=1/62
+  assert_eq(ids_of(r), [1UL, 3UL, 5UL, 2UL])
+  assert_eq(approx(r[0].score, 1.0 / 63.0 + 1.0 / 61.0, 1.0e-12), true)
+  assert_eq(approx(r[1].score, 1.0 / 61.0 + 1.0 / 64.0, 1.0e-12), true)
+  assert_eq(approx(r[2].score, 1.0 / 62.0 + 1.0 / 63.0, 1.0e-12), true)
+  assert_eq(approx(r[3].score, 1.0 / 62.0, 1.0e-12), true)
+}

@@ -1764,3 +1764,245 @@ async fn[S : @store.ObjectStore] results_from_candidates(
 
 pub extend QueryResult with Debug::{to_repr}
 pub extend SegStats with Debug::{to_repr}
+
+// ============================================================================
+// Turbopuffer-parity query features:
+//   1. aggregate_docs / AggregateSpec (Count, SumTs, GroupBy)
+//   2. multi_query_rrf / SubQuery (multi-query + Reciprocal Rank Fusion)
+// ============================================================================
+
+///|
+/// 聚合规格（对齐 turbopuffer aggregations 语义）：
+/// - Count：满足 filter 的存活文档总数
+/// - SumTs：ts 字段（i64）的加和（Double）
+/// - GroupBy(field)：按 field 分组，统计各值的文档数（支持 "category" / "public" 等列）
+pub(all) enum AggregateSpec {
+  Count
+  SumTs
+  GroupBy(String)
+}
+
+///|
+/// 聚合结果：
+/// - count：总文档数（满足 filter 的存活文档数）
+/// - sum_ts：ts 字段和（仅 SumTs 时有效）
+/// - groups：分组统计 `{value → count}`（仅 GroupBy 时有效）
+#derive(Debug)
+pub(all) struct AggregateResult {
+  count : Int
+  sum_ts : Double
+  groups : Map[String, Int]
+}
+
+///|
+fn col_value_as_string(cv : ColumnValues, row : Int) -> String? {
+  match cv {
+    ColStr(arr) => arr.get(row)
+    ColDict(dict, codes) =>
+      match codes.get(row) {
+        Some(c) => dict.get(c.to_int())
+        None => None
+      }
+    ColBool(arr) =>
+      match arr.get(row) {
+        Some(b) => Some(if b { "true" } else { "false" })
+        None => None
+      }
+    ColBitmap(bytes) => {
+      let off = 20 + (row >> 3)
+      if off < bytes.length() {
+        let bit = (bytes[off].to_int() & (1 << (row & 7))) != 0
+        Some(if bit { "true" } else { "false" })
+      } else {
+        None
+      }
+    }
+    ColI64(arr) =>
+      match arr.get(row) {
+        Some(v) => Some(v.to_string())
+        None => None
+      }
+    ColU64(arr) =>
+      match arr.get(row) {
+        Some(v) => Some(v.to_string())
+        None => None
+      }
+  }
+}
+
+///|
+/// 执行聚合：对满足 filter 的存活文档集合，按照 specs 求值。
+/// 以 filter pushdown + per-segment 列扫描完成聚合，与检索路径保持同一套 tombstone/filter 语义。
+pub async fn[S : @store.ObjectStore] aggregate_docs(
+  n : Namespace[S],
+  filter : Filter?,
+  specs : Array[AggregateSpec],
+) -> AggregateResult {
+  if specs.is_empty() {
+    let cnt = count_docs(n, filter)
+    return { count: cnt, sum_ts: 0.0, groups: Map([]) }
+  }
+
+  let tomb = tombstones_of(n)
+  let mut total_count = 0
+  let mut total_sum_ts = 0.0
+  let groups : Map[String, Int] = Map([])
+
+  let mut need_ts = false
+  let mut need_group = false
+  let mut group_field = ""
+  for spec in specs {
+    match spec {
+      Count => ()
+      SumTs => need_ts = true
+      GroupBy(field) => {
+        need_group = true
+        group_field = field
+      }
+    }
+  }
+
+  for si in 0..<n.manifest.segments.length() {
+    let seg = n.manifest.segments[si]
+    let cs = ensure_seg(n, si)
+    if !seg_may_match(cs, filter) {
+      continue
+    }
+
+    let col_cache : Map[String, ColumnValues] = Map([])
+    let bs = match filter {
+      Some(f) => eval_filter_columnar_with_cache(n, cs, seg.id, f, col_cache)
+      None => BitSet::all_set(cs.row_count)
+    }
+    if bs.is_empty() {
+      continue
+    }
+
+    let ts_vals : Array[Int64]? = if need_ts {
+      match load_column_values(n, cs, seg.id, "ts", col_cache) {
+        ColI64(arr) => Some(arr)
+        _ => raise @core.Corrupt("aggregate_docs: ts column is not i64")
+      }
+    } else {
+      None
+    }
+
+    let group_col : ColumnValues? = if need_group && group_field != "" {
+      Some(load_column_values(n, cs, seg.id, group_field, col_cache))
+    } else {
+      None
+    }
+
+    let rows = bs.to_rows()
+    for r in rows {
+      let id = row_id(n, cs, seg.id, r)
+      if tomb.contains(id) {
+        continue
+      }
+      total_count += 1
+      if need_ts {
+        match ts_vals {
+          Some(arr) =>
+            match arr.get(r) {
+              Some(v) => total_sum_ts += v.to_double()
+              None => ()
+            }
+          None => ()
+        }
+      }
+      if need_group {
+        match group_col {
+          Some(cv) =>
+            match col_value_as_string(cv, r) {
+              Some(gk) => {
+                let cur = match groups.get(gk) {
+                  Some(c) => c
+                  None => 0
+                }
+                groups.set(gk, cur + 1)
+              }
+              None => ()
+            }
+          None => ()
+        }
+      }
+    }
+  }
+
+  { count: total_count, sum_ts: total_sum_ts, groups }
+}
+
+///|
+pub extend AggregateResult with Debug::{to_repr}
+
+///|
+/// 单个子查询描述符（向量 or BM25，可混合）：
+/// - query_text: BM25 查询词（空串跳过 BM25 路径）
+/// - query_vec:  向量（空数组跳过向量路径）
+/// - nprobe:     向量检索探针数（向量路径有效；<=0 时默认为 1）
+/// - filter:     可选过滤谓词
+/// - weight:     RRF 融合权重（<=0 时默认为 1.0）
+pub(all) struct SubQuery {
+  query_text : String
+  query_vec : Array[Float]
+  nprobe : Int
+  filter : Filter?
+  weight : Double
+}
+
+///|
+/// 执行多路子查询，用 Reciprocal Rank Fusion 融合各路排名后返回 top-k。
+/// 融合公式：score(d) = Σ_i weight_i / (rank_constant + rank_i(d))，rank 从 1 开始计。
+pub async fn[S : @store.ObjectStore] multi_query_rrf(
+  n : Namespace[S],
+  sub_queries : Array[SubQuery],
+  k : Int,
+  rank_constant : Double,
+) -> Array[QueryResult] {
+  if k <= 0 || sub_queries.is_empty() {
+    return []
+  }
+  let rrf_k = if rank_constant > 0.0 { rank_constant } else { RRF_K }
+  let scores : Map[UInt64, Double] = Map([])
+
+  for sq in sub_queries {
+    let w = if sq.weight > 0.0 { sq.weight } else { 1.0 }
+
+    if sq.query_text != "" {
+      let bm_results = bm25_search(n, sq.query_text, k, sq.filter)
+      let mut rank = 1
+      for r in bm_results {
+        let cur = match scores.get(r.id) {
+          Some(v) => v
+          None => 0.0
+        }
+        scores.set(r.id, cur + w / (rrf_k + rank.to_double()))
+        rank += 1
+      }
+    }
+
+    if !sq.query_vec.is_empty() {
+      let nprobe = if sq.nprobe > 0 { sq.nprobe } else { 1 }
+      let vec_results = vec_search(n, sq.query_vec, k, nprobe, sq.filter)
+      let mut rank = 1
+      for r in vec_results {
+        let cur = match scores.get(r.id) {
+          Some(v) => v
+          None => 0.0
+        }
+        scores.set(r.id, cur + w / (rrf_k + rank.to_double()))
+        rank += 1
+      }
+    }
+  }
+
+  let out : Array[QueryResult] = Array(capacity=scores.length())
+  for kv in scores.iter() {
+    out.push({ id: kv.0, score: kv.1 })
+  }
+  out.sort_by(fn(a, b) { b.score.compare(a.score) })
+  if out.length() > k {
+    out.truncate(k)
+  }
+  out
+}

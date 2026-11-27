@@ -383,6 +383,21 @@ pub fn decode_slab_file(bs : Bytes) -> (Int, SlabIndex) raise @core.SpndError {
   (version, index)
 }
 
+fn build_slab_index(
+  components : Array[SlabComponentPayload],
+  start_offset : Int,
+) -> (SlabIndex, Int) {
+  let mut cur_offset = start_offset
+  let entries : Array[SlabEntry] = Array(capacity=components.length())
+  for c in components {
+    let offset = cur_offset.to_int64()
+    let length = c.data.length().to_int64()
+    entries.push({ name: c.name, offset, length, row_count: c.row_count })
+    cur_offset += c.data.length()
+  }
+  ({ entries, }, cur_offset)
+}
+
 ///|
 /// 打包各组件为 SlabV2 单文件。
 /// - index_at_end = true：连续数据块位于头部之后，Index 与 Trailer 位于文件末尾。
@@ -392,15 +407,7 @@ pub fn encode_slab(
   index_at_end~ : Bool = false,
 ) -> (Bytes, SlabIndex) {
   if index_at_end {
-    let mut cur_offset = SLAB_HEADER_LEN
-    let entries : Array[SlabEntry] = Array(capacity=components.length())
-    for c in components {
-      let offset = cur_offset.to_int64()
-      let length = c.data.length().to_int64()
-      entries.push({ name: c.name, offset, length, row_count: c.row_count })
-      cur_offset += c.data.length()
-    }
-    let index : SlabIndex = { entries, }
+    let (index, cur_offset) = build_slab_index(components, SLAB_HEADER_LEN)
     let index_offset = cur_offset.to_int64()
     let index_bytes = encode_slab_index(index)
     
@@ -427,15 +434,7 @@ pub fn encode_slab(
       let name_bs = @utf8.encode(c.name)
       index_len += 2 + name_bs.length() + 8 + 8 + 4
     }
-    let mut cur_offset = SLAB_HEADER_LEN + index_len
-    let entries : Array[SlabEntry] = Array(capacity=components.length())
-    for c in components {
-      let offset = cur_offset.to_int64()
-      let length = c.data.length().to_int64()
-      entries.push({ name: c.name, offset, length, row_count: c.row_count })
-      cur_offset += c.data.length()
-    }
-    let index : SlabIndex = { entries, }
+    let (index, _) = build_slab_index(components, SLAB_HEADER_LEN + index_len)
     let index_bytes = encode_slab_index(index)
     
     let b = Buffer()
@@ -451,6 +450,51 @@ pub fn encode_slab(
     }
     (b.to_bytes(), index)
   }
+}
+
+///|
+/// 零拷贝分片打包各组件为 SlabV2 字节切片数组（Header+SLIX 与各组件 payload 分离，
+/// 避免将所有组件拼接成一个连续的大 `Bytes` 缓冲区）。
+/// - index_at_end = false：parts[0] 为 Header(14B)+SLIX，后续为各组件 `c.data`。
+/// - index_at_end = true：parts[0] 为 Header(14B)，中间为各组件 `c.data`，末尾为 SLIX+Trailer(16B)。
+pub fn encode_slab_parts(
+  components : Array[SlabComponentPayload],
+  index_at_end~ : Bool = false,
+) -> Array[Bytes] {
+  let parts : Array[Bytes] = Array(capacity=components.length() + 2)
+  if index_at_end {
+    let (index, cur_offset) = build_slab_index(components, SLAB_HEADER_LEN)
+    let index_offset = cur_offset.to_int64()
+    let index_bytes = encode_slab_index(index)
+    parts.push(encode_slab_header(SLAB_VERSION, index_offset))
+    for c in components {
+      parts.push(c.data)
+    }
+    let trailer = Buffer()
+    trailer.write_bytes(index_bytes)
+    trailer.write_int64_le(index_offset)
+    trailer.write_uint_le(index_bytes.length().reinterpret_as_uint())
+    trailer.write_string_utf8(SLAB_MAGIC)
+    parts.push(trailer.to_bytes())
+  } else {
+    let mut index_len = 8
+    for c in components {
+      let name_bs = @utf8.encode(c.name)
+      index_len += 2 + name_bs.length() + 8 + 8 + 4
+    }
+    let (index, _) = build_slab_index(components, SLAB_HEADER_LEN + index_len)
+    let index_bytes = encode_slab_index(index)
+    let hdr = Buffer()
+    hdr.write_string_utf8(SLAB_MAGIC)
+    hdr.write_uint16_le(SLAB_VERSION.to_uint16())
+    hdr.write_int64_le(SLAB_HEADER_LEN.to_int64())
+    hdr.write_bytes(index_bytes)
+    parts.push(hdr.to_bytes())
+    for c in components {
+      parts.push(c.data)
+    }
+  }
+  parts
 }
 
 pub extend SegmentFormat with Debug::{to_repr}

@@ -320,6 +320,45 @@ fn S3Client::build_put(
 }
 
 ///|
+fn S3Client::build_put_vectored(
+  self : S3Client,
+  key : String,
+) -> @s3store.SignedRequest {
+  let amz_date = (self.now_amz_date)()
+  let payload_hash = "UNSIGNED-PAYLOAD"
+  let date_stamp = amz_date[:8].to_owned()
+  let path = self.object_path(key)
+  let headers : Array[(String, String)] = [
+    ("host", self.host),
+    ("x-amz-date", amz_date),
+    ("x-amz-content-sha256", payload_hash),
+  ]
+  let canonical = @s3store.sigv4_canonical_request(
+    "PUT", path, "", headers, payload_hash,
+  )
+  let scope = "\{date_stamp}/\{self.region}/s3/aws4_request"
+  let sts = @s3store.sigv4_string_to_sign(amz_date, scope, canonical)
+  let signing_key = @s3store.sigv4_signing_key(
+    self.creds.secret_key,
+    date_stamp,
+    self.region,
+    "s3",
+  )
+  let signature = @s3store.bytes_to_hex(
+    @s3store.hmac_sha256(signing_key, @utf8.encode(sts)),
+  )
+  let (_, signed_names) = @s3store.canonical_header_block(headers)
+  let authorization = "AWS4-HMAC-SHA256 Credential=\{self.creds.access_key}/\{scope}, SignedHeaders=\{signed_names}, Signature=\{signature}"
+  headers.push(("Authorization", authorization))
+  {
+    http_method: "PUT",
+    url: "\{self.scheme}://\{self.host}\{path}",
+    headers,
+    body: empty_payload(),
+  }
+}
+
+///|
 fn S3Client::build_delete(
   self : S3Client,
   key : String,
@@ -444,10 +483,11 @@ fn discard_slot(slot : S3Slot) -> Unit {
 }
 
 ///|
-/// 单次 HTTP 往返。失败（网络错误）时关闭该槽位连接后把错误抛出。
-async fn S3Client::raw_send(
+/// 单次 HTTP 往返（支持多片零拷贝流式写入）。失败（网络错误）时关闭该槽位连接后把错误抛出。
+async fn S3Client::raw_send_parts(
   self : S3Client,
   req : @s3store.SignedRequest,
+  parts : Array[Bytes],
 ) -> RawResponse {
   let path = request_path(req.url)
   let meth = request_method(req.http_method)
@@ -460,23 +500,29 @@ async fn S3Client::raw_send(
     }
     headers.set(@http.CaseInsensitiveString(name), h.1)
   }
+  let mut total_len = 0L
+  for p in parts {
+    total_len += p.length().to_int64()
+  }
   // @http.Client 在没有 Content-Length 时会退回 chunked 编码，S3 不接受；
   // 这里显式声明（PUT 即使空 body 也声明 0，避免 411 Length Required）。
   // 该头未参与签名（S3 只校验 SignedHeaders 中的头），不影响 Authorization。
-  let needs_length = req.body.length() > 0 ||
+  let needs_length = total_len > 0L ||
     (meth is @http.Put || meth is @http.Post)
   if needs_length {
     headers.set(
       @http.CaseInsensitiveString("content-length"),
-      req.body.length().to_string(),
+      total_len.to_string(),
     )
   }
   let slot = self.acquire()
   let attempt : Result[RawResponse, Error] = try {
     let client = self.ensure_client(slot)
     client.request(meth, path, extra_headers=headers)
-    if req.body.length() > 0 {
-      client.write(req.body)
+    for part in parts {
+      if part.length() > 0 {
+        client.write(part)
+      }
     }
     let resp = client.end_request()
     let data = client.read_all()
@@ -589,15 +635,20 @@ fn rand_below(n : Int) -> Int {
 /// 发送（带重试）：每次尝试都重新签名，因此 body 可重放。
 ///
 /// 重试条件：429 / 500 / 502 / 503 / 504 / 网络错误。
-async fn S3Client::send(
+async fn S3Client::send_parts(
   self : S3Client,
   build : () -> @s3store.SignedRequest,
+  parts_override : Array[Bytes]?,
 ) -> RawResponse {
   let mut attempt = 1
   while attempt <= self.max_attempts {
     let req = build()
+    let parts = match parts_override {
+      Some(ps) => ps
+      None => if req.body.length() > 0 { [req.body] } else { [] }
+    }
     let res : Result[RawResponse, Error] = try {
-      Ok(self.raw_send(req))
+      Ok(self.raw_send_parts(req, parts))
     } catch {
       e => Err(e)
     }
@@ -621,6 +672,14 @@ async fn S3Client::send(
     attempt += 1
   }
   raise S3ClientError::MalformedResponse("retry loop exhausted")
+}
+
+///|
+async fn S3Client::send(
+  self : S3Client,
+  build : () -> @s3store.SignedRequest,
+) -> RawResponse {
+  self.send_parts(build, None)
 }
 
 ///|
@@ -706,6 +765,21 @@ pub async fn S3Client::put(
 ) -> Unit {
   let r = self.send(fn() { self.build_put(key, body, None, None) })
   ensure_ok("PUT " + key, r)
+}
+
+///|
+/// 分片零拷贝 PutObject：计算总 Content-Length 并逐片流式写入 HTTP 连接，
+/// 避免将多个 Bytes 切片拼接为单个大缓冲区。2xx 返回 true，其余返回 false。
+pub async fn S3Client::put_vectored(
+  self : S3Client,
+  key : String,
+  parts : Array[Bytes],
+) -> Bool {
+  let r = self.send_parts(
+    fn() { self.build_put_vectored(key) },
+    Some(parts),
+  )
+  is_ok_status(r.status)
 }
 
 ///|

@@ -214,3 +214,66 @@ async test "uring: large (>64KB) overflow buffer and 32-way pipelined read_range
   engine.remove_file(path)
 }
 
+///|
+#borrow(path)
+extern "C" fn tf_wb_creat(path : Bytes, mode : UInt) -> Int = "creat"
+
+///|
+extern "C" fn tf_wb_close(fd : Int) -> Int = "close"
+
+///|
+fn tf_wb_cstr(s : String) -> Bytes {
+  let b = Buffer()
+  b.write_string_utf8(s)
+  b.write_byte(b'\x00')
+  b.to_bytes()
+}
+
+///|
+async test "uring: writev_parts writes multiple slices cleanly and reads back identically" {
+  let engine = UringEngine::new(queue_depth=16)
+  defer engine.close()
+  let path = tf_test_path("writev")
+  let fd = tf_wb_creat(tf_wb_cstr(path), 0o644U)
+  assert_true(fd >= 0)
+  let reg_rc = engine.register_files([fd])
+  assert_true(reg_rc >= 0)
+
+  let p0 = tf_test_payload(123)
+  let p1 = Bytes::make(0, b'\x00')
+  let p2 = tf_test_payload(4097)
+  let p3 = b"hello-writev-tail"
+  let parts : Array[Bytes] = [p0, p1, p2, p3]
+  let want_total = p0.length() + p1.length() + p2.length() + p3.length()
+  let written = engine.writev_parts(fd, 0, parts)
+  assert_eq(written, want_total)
+
+  // 追加一段在非零 offset 处
+  let extra1 = b"-EXTRA1-"
+  let extra2 = tf_test_payload(256)
+  let written2 = engine.writev_parts(fd, want_total, [extra1, extra2])
+  assert_eq(written2, extra1.length() + extra2.length())
+
+  // 空切片数组返回 0
+  let written_empty = engine.writev_parts(fd, 0, [])
+  assert_eq(written_empty, 0)
+
+  let _ = engine.register_files([])
+  assert_eq(tf_wb_close(fd), 0)
+
+  let expected_buf = Buffer()
+  expected_buf.write_bytes(p0)
+  expected_buf.write_bytes(p1)
+  expected_buf.write_bytes(p2)
+  expected_buf.write_bytes(p3)
+  expected_buf.write_bytes(extra1)
+  expected_buf.write_bytes(extra2)
+  let expected = expected_buf.to_bytes()
+
+  match engine.read_file(path) {
+    Some(got) => assert_eq(got, expected)
+    None => fail("read_file returned None after writev_parts")
+  }
+  engine.remove_file(path)
+}
+

@@ -253,3 +253,96 @@ test "Retry-After 解析与指数退避计算" {
   assert_eq(backoff_delay_ms(3), 200)
   assert_eq(backoff_delay_ms(10), 2000)
 }
+
+///|
+test "build_put_vectored 使用 UNSIGNED-PAYLOAD 签名" {
+  let c = test_client()
+  let req = c.build_put_vectored("slab/seg-1.slab")
+  assert_eq(req.http_method, "PUT")
+  assert_eq(req.url, "https://s3.amazonaws.com/bkt/slab/seg-1.slab")
+  assert_eq(
+    header_get(req.headers, "x-amz-content-sha256"),
+    Some("UNSIGNED-PAYLOAD"),
+  )
+  assert_eq(
+    signed_headers(req.headers),
+    "host;x-amz-content-sha256;x-amz-date",
+  )
+  assert_eq(signature_of(req.headers).length(), 64)
+}
+
+///|
+async test "put_vectored 流式发送精确 Content-Length 与总载荷" {
+  let mut bound : (@http.Server, Int)? = None
+  let mut port = 19350
+  while port < 19380 && bound is None {
+    let addr = @socket.Addr::parse("127.0.0.1:\{port}")
+    let s : @http.Server? = Some(@http.Server::Server(addr)) catch { _ => None }
+    match s {
+      Some(srv) => bound = Some((srv, port))
+      None => ()
+    }
+    port += 1
+  }
+  let (server, port) = match bound {
+    Some(x) => x
+    None => panic()
+  }
+  let received : Map[String, (String?, Bytes)] = Map([])
+  @async.with_task_group() <| group => {
+    group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
+      server.run_forever(
+        async fn (req, body, conn) {
+          let payload = body.read_all().binary()
+          let cl = req.headers.get(@http.CaseInsensitiveString("content-length"))
+          received.set(req.path, (cl, payload))
+          if req.path.has_suffix("/reject") {
+            conn.send_response(403, "Forbidden", extra_headers=headers_of([("content-length", "0")]))
+          } else {
+            conn.send_response(200, "OK", extra_headers=headers_of([("content-length", "0")]))
+          }
+          conn.end_response()
+        },
+        allow_failure=true,
+      )
+    }
+    let client = S3Client::new(
+      "http://127.0.0.1:\{port}",
+      "bkt",
+      "us-east-1",
+      "AKIDEXAMPLE",
+      "secret",
+      max_inflight=2,
+      max_attempts=2,
+    )
+    defer client.close()
+
+    let parts : Array[Bytes] = [
+      b"SLAB\x02\x00",
+      b"",
+      b"part-one-",
+      b"part-two-12345",
+    ]
+    assert_true(client.put_vectored("seg/01.slab", parts))
+    match received.get("/bkt/seg/01.slab") {
+      Some((cl, payload)) => {
+        assert_eq(cl, Some("29"))
+        assert_eq(payload, b"SLAB\x02\x00part-one-part-two-12345")
+      }
+      None => fail("missing put_vectored request")
+    }
+
+    // 空分片集合也应发送 Content-Length: 0
+    assert_true(client.put_vectored("seg/empty.slab", [b"", b""]))
+    match received.get("/bkt/seg/empty.slab") {
+      Some((cl, payload)) => {
+        assert_eq(cl, Some("0"))
+        assert_eq(payload.length(), 0)
+      }
+      None => fail("missing empty put_vectored request")
+    }
+
+    // 非 2xx 返回 false
+    assert_false(client.put_vectored("seg/reject", [b"abc"]))
+  }
+}

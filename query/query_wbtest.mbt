@@ -1689,3 +1689,120 @@ async test "multi_query_rrf fuses BM25 and vector sub-queries" {
   assert_eq(approx(r[2].score, 1.0 / 62.0 + 1.0 / 63.0, 1.0e-12), true)
   assert_eq(approx(r[3].score, 1.0 / 62.0, 1.0e-12), true)
 }
+
+///|
+async test "cold multi-segment vec_search and bm25_search batch Range GETs across segments" {
+  let inner = @store.MemStore::new()
+  let ns = "coldbatch"
+  let cent = @format.Centroids::{
+    dim: 2,
+    data: [1.0, 0.0, 0.0, 1.0],
+  }
+  tput(inner, "\{ns}/_centroids/v1.bin", @format.encode_centroids(cent))
+  let ns_meta : @format.NamespaceMeta = {
+    format: "seekpond/v1",
+    ns_name: ns,
+    head_manifest: "m1",
+    vec_global_version: None,
+    distance_metric: "cosine",
+    vector_dim: 2,
+    vector_dtype: "f32",
+    k1: 1.2,
+    b: 0.75,
+    fts_tokenizer: None,
+  }
+  tput(
+    inner,
+    "\{ns}/_meta/namespace.json",
+    @utf8.encode(ns_meta.to_json().stringify()),
+  )
+  // 4 个冷 SlabV2 段（混用 index_at_end=false / true），每段 2 个文档与 2 个分区。
+  let seg_metas : Array[@format.SegmentMeta] = Array()
+  for si in 0..<4 {
+    let seg_id = "seg-\{si}"
+    let id0 = (si * 2 + 1).to_uint64()
+    let id1 = (si * 2 + 2).to_uint64()
+    let dy = Float::from_double(si.to_double() * 0.1)
+    let sz = slab_seed(
+      inner,
+      ns,
+      seg_id,
+      [id0, id1],
+      ["fox alpha \{seg_id}", "dog beta \{seg_id}"],
+      ["a", "b"],
+      [(si * 100 + 10).to_int64(), (si * 100 + 20).to_int64()],
+      [true, false],
+      [1.0, dy, 0.0, 1.0],
+      2,
+      [3, 3],
+      [
+        ("fox", [{ row: 0, tf: 1 + si }]),
+        ("dog", [{ row: 1, tf: 1 }]),
+      ],
+      false,
+      [
+        (0, [0], [1.0, dy]),
+        (1, [1], [0.0, 1.0]),
+      ],
+      [0, 1],
+      si,
+      si % 2 == 1,
+    )
+    seg_metas.push({
+      id: seg_id,
+      row_count: 2,
+      min_id: id0,
+      max_id: id1,
+      doc_len_sum: 6,
+      size_bytes: sz,
+      routing_centroid: None,
+    })
+  }
+  let man : @format.ManifestData = {
+    id: "m1",
+    parent: None,
+    segments: seg_metas,
+    deleted: [],
+    deleted_roar: None,
+    centroid_version: "v1",
+    vec_global_version: None,
+    global_gen: None,
+    num_docs: 8,
+    avg_doc_len: 3.0,
+  }
+  tput(inner, "\{ns}/_manifest/m1.json", @utf8.encode(man.to_json().stringify()))
+
+  // 1) 冷向量检索：4 个段应通过批量入口探测 SlabIndex（含尾部补读）、
+  //    批量读 vec/part-*（1 次 get_range_many_coalesced）、批量读 rows/id.bin。
+  let s_vec = CountingBatchStore::new(inner)
+  let n_vec = open(s_vec, ns)
+  inner.cold()
+  inner.reset_cost()
+  s_vec.reset_counts()
+  let vec_res = vec_search(n_vec, [1.0, 0.0], 4, 1, None)
+  assert_eq(vec_res.length(), 4)
+  // 4 个段未逐段串行：meta 1 次 get_many；slab 探测(头+尾) + vec/centroids + vec/part-* + rows/id.bin
+  // 全部按波次批量发往 get_range_many（远小于 4 段串行所需的 >=12 次）。
+  assert_eq(s_vec.many_calls, 1)
+  assert_eq(s_vec.range_calls <= 5, true)
+  assert_eq(inner.cost().ranged_gets > 0, true)
+
+  // 与逐段结果核对一致（top-1 为 seg-0 的 id=1，cosine=1.0）
+  assert_eq(vec_res[0].id, 1UL)
+  assert_eq(approx(vec_res[0].score, 1.0, 1.0e-6), true)
+
+  // 2) 冷 BM25 检索：4 个段批量读 meta.json、SLAB_INDEX_PREFETCH、fts/dir、fts/doc_len。
+  let s_bm = CountingBatchStore::new(inner)
+  let n_bm = open(s_bm, ns)
+  inner.cold()
+  inner.reset_cost()
+  s_bm.reset_counts()
+  let bm_res = bm25_search(n_bm, "fox", 4, None)
+  assert_eq(bm_res.length(), 4)
+  // meta.json 1 次 get_many + blockmax 缺失回退 1 次 get_many（<=2）
+  assert_eq(s_bm.many_calls <= 2, true)
+  // 与 use_wand=false 基线结果完全一致
+  let n_base = open(inner, ns)
+  let base_res = bm25_search_impl(n_base, "fox", 4, None, false)
+  assert_eq(ids_of(bm_res), ids_of(base_res))
+}

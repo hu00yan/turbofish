@@ -1212,6 +1212,144 @@ pub async fn[S : @store.ObjectStore] vec_search(
 }
 
 ///|
+/// 跨段批量预热向量检索所需组件（3 波并发 I/O，替代逐段串行 await）：
+///   1) 批量探测候选段 SlabIndex（1 次 `get_range_many`）；
+///   2) 批量拉取候选段 `vec/centroids`（1 次 `seg_read_components_many`）；
+///   3) 计算每段 `seg_probes` 后，把所有候选段缺失的 `vec/part-*`（及 PQ 码本）
+///      拍平成 1 次 `seg_read_components_many`（`get_range_many_coalesced`）。
+async fn[S : @store.ObjectStore] prewarm_vec_segments(
+  n : Namespace[S],
+  candidate_segs : Array[Int],
+  qv : Array[Float],
+  probes : Array[Int],
+  nprobe : Int,
+  euclidean : Bool,
+) -> Unit {
+  if candidate_segs.is_empty() {
+    return
+  }
+  // Wave 1: 批量探测所有候选段的 SlabIndex。
+  let slab_items : Array[(String, CachedSeg)] = Array(
+    capacity=candidate_segs.length(),
+  )
+  let cand_css : Array[CachedSeg] = Array(capacity=candidate_segs.length())
+  for si in candidate_segs {
+    let seg = n.manifest.segments[si]
+    let cs = ensure_seg(n, si)
+    cand_css.push(cs)
+    slab_items.push((seg.id, cs))
+  }
+  prewarm_slab_indices(n, slab_items)
+
+  // Wave 2: 批量拉取未缓存且可能存在 `vec/centroids` 的段。
+  let cent_reqs : Array[(String, CachedSeg, String)] = Array()
+  let cent_css : Array[CachedSeg] = Array()
+  for idx in 0..<candidate_segs.length() {
+    let si = candidate_segs[idx]
+    let seg = n.manifest.segments[si]
+    let cs = cand_css[idx]
+    if cs.local_cent_tried {
+      continue
+    }
+    let known_absent = cs.slab_tried &&
+      (
+        match cs.slab_index {
+          Some(sidx) => slab_entry_of(sidx, "vec/centroids") is None
+          None => false
+        }
+      )
+    if known_absent {
+      cs.local_cent_tried = true
+      cs.local_cent = None
+      continue
+    }
+    cent_reqs.push((seg.id, cs, "vec/centroids"))
+    cent_css.push(cs)
+  }
+  if !cent_reqs.is_empty() {
+    let cent_res = seg_read_components_many(n, cent_reqs)
+    for i in 0..<cent_reqs.length() {
+      cent_css[i].local_cent_tried = true
+      match cent_res[i] {
+        Some(bs) => cent_css[i].local_cent = Some(@format.decode_centroids(bs))
+        None => ()
+      }
+    }
+  }
+
+  // Wave 3: 逐段计算 seg_probes，拍平所有缺失 `vec/part-*` 成一次 coalesced 批量读。
+  let part_reqs : Array[(String, CachedSeg, String)] = Array()
+  let part_meta : Array[(CachedSeg, Int)] = Array()
+  let cb_reqs : Array[(String, CachedSeg, String)] = Array()
+  let cb_css : Array[CachedSeg] = Array()
+  for idx in 0..<candidate_segs.length() {
+    let si = candidate_segs[idx]
+    let seg = n.manifest.segments[si]
+    let cs = cand_css[idx]
+    let part_set : Set[Int] = Set([])
+    for cid in cs.partitions {
+      part_set.add(cid)
+    }
+    let seg_probes = match cs.local_cent {
+      Some(lc) => select_probes(lc, qv, nprobe.max(1), euclidean)
+      None => probes
+    }
+    let seen_cids : Set[Int] = Set([])
+    let mut any_part = false
+    for cid in seg_probes {
+      if !part_set.contains(cid) {
+        continue
+      }
+      any_part = true
+      if seen_cids.contains(cid) || cs.vec_parts.get(cid) is Some(_) {
+        continue
+      }
+      seen_cids.add(cid)
+      part_reqs.push((seg.id, cs, "vec/part-\{cid}.bin"))
+      part_meta.push((cs, cid))
+    }
+    if any_part && cs.pq_codebook is None && cs.slab_tried {
+      match cs.slab_index {
+        Some(sidx) =>
+          if slab_entry_of(sidx, "vec/pq-codebook.bin") is Some(_) {
+            cb_reqs.push((seg.id, cs, "vec/pq-codebook.bin"))
+            cb_css.push(cs)
+          }
+        None => ()
+      }
+    }
+  }
+  if !part_reqs.is_empty() {
+    let loaded = seg_read_components_many(n, part_reqs)
+    for i in 0..<part_reqs.length() {
+      let (cs, cid) = part_meta[i]
+      let bs = match loaded[i] {
+        Some(x) => x
+        None =>
+          raise @core.NotFound(
+            seg_legacy_key(n.ns, part_reqs[i].0, part_reqs[i].2),
+          )
+      }
+      cs.vec_parts.set(cid, bs)
+    }
+  }
+  if !cb_reqs.is_empty() {
+    let loaded_cb = seg_read_components_many(n, cb_reqs)
+    for i in 0..<cb_reqs.length() {
+      match loaded_cb[i] {
+        Some(bs) => {
+          let (m, dsub, _, cbs) = @format.decode_pq_codebook(bs)
+          cb_css[i].pq_m = m
+          cb_css[i].pq_dsub = dsub
+          cb_css[i].pq_codebook = Some(cbs)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+///|
 /// 向量检索扩展入口：支持外部传入 allowed_ids 显式剪枝。
 pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
   n : Namespace[S],
@@ -1363,6 +1501,14 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
     }
     candidate_segs.push(si)
   }
+  prewarm_vec_segments(
+    n,
+    candidate_segs,
+    qv,
+    probes,
+    nprobe,
+    n.meta.distance_metric == "euclidean",
+  )
   let cands : Array[(Int, Int, Double)] = Array()
   for si in candidate_segs {
     for

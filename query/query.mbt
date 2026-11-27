@@ -753,6 +753,72 @@ pub async fn[S : @store.ObjectStore] seg_read_component_or_fail(
 }
 
 ///|
+/// 批量探测尚未判定布局的段 SlabIndex（先 1 次 `get_range_many` 预读头部，
+/// 索引在尾部者再合并为 1 次 `get_range_many` 补读，避免逐段串行 await）。
+async fn[S : @store.ObjectStore] prewarm_slab_indices(
+  n : Namespace[S],
+  items : Array[(String, CachedSeg)],
+) -> Unit {
+  let probe_seg : Array[String] = Array()
+  let probe_cs : Array[CachedSeg] = Array()
+  let seen : Set[String] = Set([])
+  for item in items {
+    let (seg_id, cs) = item
+    if !cs.slab_tried && !seen.contains(seg_id) {
+      seen.add(seg_id)
+      probe_seg.push(seg_id)
+      probe_cs.push(cs)
+    }
+  }
+  if probe_seg.is_empty() {
+    return
+  }
+  let ranges : Array[(String, Int, Int)] = Array(capacity=probe_seg.length())
+  for seg_id in probe_seg {
+    ranges.push((seg_slab_key(n.ns, seg_id), 0, SLAB_INDEX_PREFETCH))
+  }
+  let heads = @store.ObjectStore::get_range_many(n.store, ranges)
+  let tail_ranges : Array[(String, Int, Int)] = Array()
+  let tail_cs : Array[CachedSeg] = Array()
+  for i in 0..<probe_seg.length() {
+    probe_cs[i].slab_tried = true
+    match heads[i] {
+      Some(hdr) =>
+        match slab_index_of_header_bytes(hdr) {
+          Some(idx) => probe_cs[i].slab_index = Some(idx)
+          None => {
+            let (_ver, index_offset) = @format.decode_slab_header(hdr) catch {
+              _ => continue
+            }
+            let off = index_offset.to_int()
+            if off > 0 {
+              tail_ranges.push(
+                (seg_slab_key(n.ns, probe_seg[i]), off, SLAB_INDEX_TAIL_PREFETCH),
+              )
+              tail_cs.push(probe_cs[i])
+            }
+          }
+        }
+      None => ()
+    }
+  }
+  if !tail_ranges.is_empty() {
+    let tails = @store.ObjectStore::get_range_many(n.store, tail_ranges)
+    for i in 0..<tail_cs.length() {
+      match tails[i] {
+        Some(tail) => {
+          let idx = @format.decode_slab_index(tail, 0) catch {
+            _ => continue
+          }
+          tail_cs[i].slab_index = Some(idx)
+        }
+        None => ()
+      }
+    }
+  }
+}
+
+///|
 /// 批量预读统一入口（碎片段走 1 次 `get_many`，slab 段走 1 次
 /// `get_range_many`；未探测过 slab 的段先合并成 1 次 `get_range_many` 探测）。
 /// 入参 = (seg_id, CachedSeg, 相对路径)，返回与入参同长同序，缺失保持 None。
@@ -768,41 +834,11 @@ pub async fn[S : @store.ObjectStore] seg_read_components_many(
     return out
   }
   // 1) 批量探测尚未判定布局的段（每段 1 次 Range GET，合并为一次调用）。
-  let probe_seg : Array[String] = Array()
-  let probe_cs : Array[CachedSeg] = Array()
-  let seen : Set[String] = Set([])
+  let probe_items : Array[(String, CachedSeg)] = Array(capacity=reqs.length())
   for r in reqs {
-    let (seg_id, cs, _) = r
-    if !cs.slab_tried && !seen.contains(seg_id) {
-      seen.add(seg_id)
-      probe_seg.push(seg_id)
-      probe_cs.push(cs)
-    }
+    probe_items.push((r.0, r.1))
   }
-  if !probe_seg.is_empty() {
-    let ranges : Array[(String, Int, Int)] = Array(capacity=probe_seg.length())
-    for seg_id in probe_seg {
-      ranges.push((seg_slab_key(n.ns, seg_id), 0, SLAB_INDEX_PREFETCH))
-    }
-    let heads = @store.ObjectStore::get_range_many(n.store, ranges)
-    let need_tail : Array[Int] = Array()
-    for i in 0..<probe_seg.length() {
-      probe_cs[i].slab_tried = true
-      match heads[i] {
-        Some(hdr) =>
-          match slab_index_of_header_bytes(hdr) {
-            Some(idx) => probe_cs[i].slab_index = Some(idx)
-            None =>
-              // index 在尾部（或非 SlabV2）：走一次单键补读判定。
-              need_tail.push(i)
-          }
-        None => ()
-      }
-    }
-    for i in need_tail {
-      probe_cs[i].slab_index = load_slab_index(n, probe_seg[i])
-    }
-  }
+  prewarm_slab_indices(n, probe_items)
   // 2) 按布局分派：slab 段合并成一次 get_range_many，碎片段合并成一次 get_many。
   let slab_ranges : Array[(String, Int, Int)] = Array()
   let slab_pos : Array[Int] = Array()
@@ -1732,6 +1768,39 @@ async fn[S : @store.ObjectStore] results_from_candidates(
   tomb : Set[UInt64],
   k : Int,
 ) -> Array[QueryResult] {
+  // 批量预读非 dense 候选段的 rows/id.bin，避免下面循环逐段串行 await。
+  let id_reqs : Array[(String, CachedSeg, String)] = Array()
+  let id_css : Array[CachedSeg] = Array()
+  let seen_seg : Set[Int] = Set([])
+  for c in cands {
+    let si = c.0
+    if seen_seg.contains(si) {
+      continue
+    }
+    seen_seg.add(si)
+    let seg = n.manifest.segments[si]
+    let cs = ensure_seg(n, si)
+    if !cs.id_dense && cs.ids is None {
+      id_reqs.push((seg.id, cs, "rows/id.bin"))
+      id_css.push(cs)
+    }
+  }
+  if !id_reqs.is_empty() {
+    let loaded = seg_read_components_many(n, id_reqs)
+    for i in 0..<id_reqs.length() {
+      match loaded[i] {
+        Some(bs) =>
+          match @format.decode_col(bs) {
+            @format.ColU64(a) => id_css[i].ids = Some(a)
+            _ => raise @core.Corrupt("id column dtype is not u64")
+          }
+        None =>
+          raise @core.NotFound(
+            seg_legacy_key(n.ns, id_reqs[i].0, "rows/id.bin"),
+          )
+      }
+    }
+  }
   let best : Map[UInt64, (Int, Double)] = Map([])
   for c in cands {
     let (si, row, score) = c

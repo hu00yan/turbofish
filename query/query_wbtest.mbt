@@ -86,6 +86,7 @@ async fn make_test_store(deleted : Array[UInt64]) -> @store.MemStore {
         max_id: 4UL,
         doc_len_sum: 15,
         size_bytes: 0,
+        routing_centroid: None,
       },
       {
         id: "seg-01B",
@@ -94,6 +95,7 @@ async fn make_test_store(deleted : Array[UInt64]) -> @store.MemStore {
         max_id: 6UL,
         doc_len_sum: 5,
         size_bytes: 0,
+        routing_centroid: None,
       },
     ],
     deleted,
@@ -506,6 +508,7 @@ async fn make_wand_store() -> @store.MemStore {
         max_id: 400UL,
         doc_len_sum: 800,
         size_bytes: 0,
+        routing_centroid: None,
       },
     ],
     deleted: [],
@@ -889,6 +892,7 @@ async test "roaring tombstone object filters results" {
         max_id: 4UL,
         doc_len_sum: 15,
         size_bytes: 0,
+        routing_centroid: None,
       },
       {
         id: "seg-01B",
@@ -897,6 +901,7 @@ async test "roaring tombstone object filters results" {
         max_id: 6UL,
         doc_len_sum: 5,
         size_bytes: 0,
+        routing_centroid: None,
       },
     ],
     deleted: [],
@@ -1235,6 +1240,7 @@ async fn make_delta_chain_store(deleted : Array[UInt64]) -> @store.MemStore {
     max_id: 8UL,
     doc_len_sum: 4,
     size_bytes: 0,
+    routing_centroid: None,
   })
   let man2 : @format.ManifestData = {
     id: "manifest-02",
@@ -1486,6 +1492,7 @@ async test "coarse segment pruning skips irrelevant segments in multi-segment ve
         max_id: 1UL,
         doc_len_sum: 0,
         size_bytes: 0,
+        routing_centroid: None,
       },
       {
         id: "seg-b",
@@ -1494,6 +1501,7 @@ async test "coarse segment pruning skips irrelevant segments in multi-segment ve
         max_id: 2UL,
         doc_len_sum: 0,
         size_bytes: 0,
+        routing_centroid: None,
       },
     ],
     deleted: [],

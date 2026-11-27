@@ -683,5 +683,13 @@ async fn[S : @store.ObjectStore] write_segment(
   put("\{segp}/meta.json", bs_meta)
   size_bytes += bs_meta.length()
   store.put_many(items)
-  { id: seg_id, row_count: n, min_id, max_id, doc_len_sum, size_bytes }
+  {
+    id: seg_id,
+    row_count: n,
+    min_id,
+    max_id,
+    doc_len_sum,
+    size_bytes,
+    routing_centroid: None,
+  }
 }

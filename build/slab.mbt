@@ -277,8 +277,8 @@ pub fn build_segment_slab(
   let bs_id = @format.encode_col(@format.ColU64(ids))
   components.push(@format.SlabComponentPayload::new("id", bs_id, n))
 
-  // 2. Text column
-  let bs_text = @format.encode_col_str_plain(texts)
+  // 2. Text column (CLZ4 compressed by default)
+  let bs_text = @format.encode_col_str_plain(texts, compress=true)
   components.push(@format.SlabComponentPayload::new("text", bs_text, n))
 
   // 3. Category column
@@ -536,7 +536,15 @@ pub fn build_segment_slab(
   (
     slab_bytes,
     bs_meta,
-    { id: seg_id, row_count: n, min_id, max_id, doc_len_sum, size_bytes },
+    {
+      id: seg_id,
+      row_count: n,
+      min_id,
+      max_id,
+      doc_len_sum,
+      size_bytes,
+      routing_centroid: None,
+    },
   )
 }
 

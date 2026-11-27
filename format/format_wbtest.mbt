@@ -147,6 +147,7 @@ test "manifest json roundtrip" {
         max_id: 100UL,
         doc_len_sum: 1800,
         size_bytes: 123456,
+        routing_centroid: None,
       },
     ],
     deleted: [5UL, 77UL],

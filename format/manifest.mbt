@@ -10,6 +10,9 @@ pub(all) struct SegmentMeta {
   max_id : UInt64
   doc_len_sum : Int
   size_bytes : Int
+  /// 可选：段内所有向量归一化后的均值向量（粗粒度路由质心）。
+  /// 写入时计算并持久化到 manifest JSON；旧 manifest 缺此字段时为 None（向后兼容）。
+  routing_centroid : Array[Float]?
 }
 
 ///|
@@ -172,6 +175,17 @@ pub fn ManifestData::to_json(self : ManifestData) -> Json {
     sm.set("max_id", Json::number(s.max_id.to_double()))
     sm.set("doc_len_sum", Json::number(s.doc_len_sum.to_double()))
     sm.set("size_bytes", Json::number(s.size_bytes.to_double()))
+    // 仅在存在时序列化 routing_centroid（旧 manifest 无此字段，保持向后兼容）。
+    match s.routing_centroid {
+      Some(rc) => {
+        let arr : Array[Json] = Array(capacity=rc.length())
+        for f in rc {
+          arr.push(Json::number(f.to_double()))
+        }
+        sm.set("routing_centroid", Json::array(arr))
+      }
+      None => ()
+    }
     segs.push(Json::object(sm))
   }
   let dels : Array[Json] = Array()
@@ -217,6 +231,23 @@ pub fn ManifestData::to_json(self : ManifestData) -> Json {
 }
 
 ///|
+fn jopt_float_array_at(m : Map[String, Json], key : String) -> Array[Float]? {
+  match m.get(key) {
+    Some(Array(a)) => {
+      let out : Array[Float] = Array(capacity=a.length())
+      for x in a {
+        match x {
+          Number(n, ..) => out.push(Float::from_double(n))
+          _ => return None
+        }
+      }
+      Some(out)
+    }
+    _ => None
+  }
+}
+
+///|
 pub fn manifest_from_json(j : Json) -> ManifestData raise @core.SpndError {
   let m = jobj(j)
   let segs_json = jarr(jfield(m, "segments"))
@@ -230,6 +261,7 @@ pub fn manifest_from_json(j : Json) -> ManifestData raise @core.SpndError {
       max_id: jnum_at(sm, "max_id").to_uint64(),
       doc_len_sum: jnum_at(sm, "doc_len_sum").to_int(),
       size_bytes: jnum_at(sm, "size_bytes").to_int(),
+      routing_centroid: jopt_float_array_at(sm, "routing_centroid"),
     })
   }
   let dels : Array[UInt64] = Array()

@@ -1272,6 +1272,43 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
   }
   let tomb = tombstones_of(n)
   let nseg = n.manifest.segments.length()
+  // Manifest 级粗粒度路由剪枝：当多段存在且携带 routing_centroid 时，
+  // 在拉取 vec/centroids / vec/part-* Range GET 之前按相似度排序并保留 top-M（+ 缺失路由质心的段）。
+  let routed_segs : Array[Bool] = Array::make(nseg, true)
+  if nseg > 2 {
+    let qdim = qv.length()
+    let euclidean = n.meta.distance_metric == "euclidean"
+    let with_rc : Array[(Int, Double)] = Array()
+    for si in 0..<nseg {
+      match pushdown {
+        Some(p) =>
+          match p.seg_bitsets.get(n.manifest.segments[si].id) {
+            Some(bs) => if bs.is_empty() { continue }
+            None => continue
+          }
+        None => ()
+      }
+      match n.manifest.segments[si].routing_centroid {
+        Some(rc) if rc.length() == qdim && qdim > 0 => {
+          let sim = if euclidean {
+            -@core.l2sq_f32(qv, 0, rc, 0, qdim)
+          } else {
+            @core.dot_f32(qv_norm, 0, rc, 0, qdim)
+          }
+          with_rc.push((si, sim))
+        }
+        _ => ()
+      }
+    }
+    if with_rc.length() > 2 {
+      with_rc.sort_by(fn(a, b) { b.1.compare(a.1) })
+      let half = with_rc.length() / 2
+      let top_m = if half < 2 { 2 } else if half > 8 { 8 } else { half }
+      for i in top_m..<with_rc.length() {
+        routed_segs[with_rc[i].0] = false
+      }
+    }
+  }
   if nseg > 1 {
     prewarm_seg_metas(n)
   }
@@ -1281,6 +1318,9 @@ pub async fn[S : @store.ObjectStore] vec_search_with_pushdown(
   }
   let candidate_segs : Array[Int] = Array(capacity=nseg)
   for si in 0..<nseg {
+    if !routed_segs[si] {
+      continue
+    }
     let seg = n.manifest.segments[si]
     let cs = ensure_seg(n, si)
     let skip_filter = match pushdown {

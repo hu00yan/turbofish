@@ -17,6 +17,7 @@ fn make_manifest(mid : String, seg_ids : Array[String]) -> @format.ManifestData 
       max_id: 10UL,
       doc_len_sum: 50,
       size_bytes: 1024,
+      routing_centroid: None,
     })
   }
   {

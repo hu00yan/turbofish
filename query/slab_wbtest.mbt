@@ -280,6 +280,7 @@ async fn make_slab_store() -> @store.MemStore {
         max_id: 2UL,
         doc_len_sum: 4,
         size_bytes: 0,
+        routing_centroid: None,
       },
       {
         id: "seg-sa",
@@ -288,6 +289,7 @@ async fn make_slab_store() -> @store.MemStore {
         max_id: 3UL,
         doc_len_sum: 4,
         size_bytes: size_a,
+        routing_centroid: None,
       },
     ],
     deleted: [],
@@ -380,6 +382,7 @@ async fn make_slab_store() -> @store.MemStore {
         max_id: 2UL,
         doc_len_sum: 4,
         size_bytes: 0,
+        routing_centroid: None,
       },
       {
         id: "seg-sb",
@@ -388,6 +391,7 @@ async fn make_slab_store() -> @store.MemStore {
         max_id: 3UL,
         doc_len_sum: 4,
         size_bytes: 0,
+        routing_centroid: None,
       },
     ],
     deleted: [3UL], // slab 增量段的 id 3 已软删除

@@ -247,6 +247,56 @@ async fn[S : @store.ObjectStore] write_global_base_from_segs(
 }
 
 ///|
+/// 计算段内所有向量的归一化均值向量（用于 ManifestData.segments[].routing_centroid 粗粒度路由）。
+fn compute_routing_centroid(docs : Array[@core.Doc]) -> Array[Float]? {
+  if docs.is_empty() {
+    return None
+  }
+  let dim = docs[0].vector.length()
+  if dim <= 0 {
+    return None
+  }
+  let acc : Array[Double] = Array::make(dim, 0.0)
+  let mut cnt = 0
+  for d in docs {
+    if d.vector.length() != dim {
+      continue
+    }
+    let nrm = @core.norm_f32(d.vector, 0, dim)
+    if nrm > 0.0 {
+      let inv = 1.0 / nrm
+      for i in 0..<dim {
+        acc[i] += d.vector[i].to_double() * inv
+      }
+    } else {
+      for i in 0..<dim {
+        acc[i] += d.vector[i].to_double()
+      }
+    }
+    cnt += 1
+  }
+  if cnt == 0 {
+    return None
+  }
+  let mean : Array[Float] = Array(capacity=dim)
+  let mut sum_sq = 0.0
+  let inv_cnt = 1.0 / cnt.to_double()
+  for i in 0..<dim {
+    let v = acc[i] * inv_cnt
+    sum_sq += v * v
+    mean.push(Float::from_double(v))
+  }
+  let norm = sum_sq.sqrt()
+  if norm > 0.0 {
+    let inv_norm = 1.0 / norm
+    for i in 0..<dim {
+      mean[i] = Float::from_double(mean[i].to_double() * inv_norm)
+    }
+  }
+  Some(mean)
+}
+
+///|
 /// L0 单文件 Delta 写入：把一批 `docs`（可为空）+ `deletes` 编码成**一个**
 /// `segment.slab` 段，合并 tombstone 后 CAS 发布新 manifest，返回新 manifest id。
 ///
@@ -350,7 +400,7 @@ pub async fn[S : @store.ObjectStore] ingest_l0_slab(
       local_ivf=!want_global,
     )
     slab_write = Some((segment_slab_key(ns, seg_id), slab_bytes))
-    segs.push(meta)
+    segs.push({ ..meta, routing_centroid: compute_routing_centroid(docs) })
   }
   // 4. tombstone（roar 对象只在删除集合变化时写）
   let old_deleted : Array[UInt64] = match old {
@@ -624,7 +674,7 @@ pub async fn[S : @store.ObjectStore] compact_optimistic(
       local_ivf=!want_global,
     )
     store.put(segment_slab_key(ns, seg_id), slab_bytes)
-    Some(meta)
+    Some({ ..meta, routing_centroid: compute_routing_centroid(live) })
   } else {
     None
   }

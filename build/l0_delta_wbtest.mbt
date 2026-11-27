@@ -388,3 +388,105 @@ async test "l0 slab single_copy: local adaptive IVF, index_at_end=false, trimmed
   assert_eq(mem.get(manifest_key("l0local", m2_id)), None)
   assert_eq(mem.get(segment_slab_key("l0local", m3.segments[0].id)) is Some(_), true)
 }
+
+///|
+async test "l0 slab: routing_centroid round-trip and backward-compatible manifest serde" {
+  let mem = @store.MemStore::new()
+  let cfg = {
+    ..BuildConfig::single_copy("l0rc"),
+    segment_rows: 16,
+    use_f16: false,
+    vector_dim: 4,
+  }
+  let docs_a : Array[@core.Doc] = [
+    { id: 1UL, text: "alpha", vector: [1.0F, 0.0F, 0.0F, 0.0F], category: "a", ts: 1L, public: true },
+    { id: 2UL, text: "alpha two", vector: [1.0F, 0.0F, 0.0F, 0.0F], category: "a", ts: 2L, public: true },
+  ]
+  let docs_b : Array[@core.Doc] = [
+    { id: 3UL, text: "beta", vector: [0.0F, 1.0F, 0.0F, 0.0F], category: "b", ts: 3L, public: true },
+  ]
+  let m1_id = ingest_l0_slab(mem, cfg, docs_a, [])
+  let m1 = load_manifest(mem, "l0rc", m1_id)
+  assert_eq(m1.segments.length(), 1)
+  match m1.segments[0].routing_centroid {
+    Some(rc) => {
+      assert_eq(rc.length(), 4)
+      assert_eq((rc[0].to_double() - 1.0).abs() < 1.0e-5, true)
+      assert_eq(rc[1].to_double().abs() < 1.0e-5, true)
+    }
+    None => fail("expected routing_centroid on segment 0")
+  }
+  let m2_id = ingest_l0_slab(mem, cfg, docs_b, [])
+  let m2 = load_manifest(mem, "l0rc", m2_id)
+  assert_eq(m2.segments.length(), 2)
+  match m2.segments[1].routing_centroid {
+    Some(rc) => {
+      assert_eq(rc.length(), 4)
+      assert_eq((rc[1].to_double() - 1.0).abs() < 1.0e-5, true)
+    }
+    None => fail("expected routing_centroid on segment 1")
+  }
+  // compact_optimistic 也应为合并段计算 routing_centroid
+  let m3_id = compact_optimistic(mem, cfg).unwrap()
+  let m3 = load_manifest(mem, "l0rc", m3_id)
+  assert_eq(m3.segments.length(), 1)
+  match m3.segments[0].routing_centroid {
+    Some(rc) => {
+      assert_eq(rc.length(), 4)
+      // 3 条单位向量 [1,0,0,0], [1,0,0,0], [0,1,0,0] 的归一化均值 ≈ [2/sqrt(5), 1/sqrt(5), 0, 0]
+      let expected0 = 2.0 / 5.0.sqrt()
+      let expected1 = 1.0 / 5.0.sqrt()
+      assert_eq((rc[0].to_double() - expected0).abs() < 1.0e-5, true)
+      assert_eq((rc[1].to_double() - expected1).abs() < 1.0e-5, true)
+    }
+    None => fail("expected routing_centroid after compact_optimistic")
+  }
+  // 向后兼容：缺少 routing_centroid 字段的旧 manifest JSON 解析为 None
+  let legacy_json = @json.parse(
+    "{\"id\":\"m0\",\"parent\":null,\"segments\":[{\"id\":\"seg-0\",\"row_count\":1,\"min_id\":1,\"max_id\":1,\"doc_len_sum\":2,\"size_bytes\":100}],\"deleted\":[],\"deleted_roar\":null,\"vec_global_version\":null,\"centroid_version\":\"c0\",\"num_docs\":1,\"avg_doc_len\":2.0}",
+  )
+  let legacy_m = @format.manifest_from_json(legacy_json)
+  assert_eq(legacy_m.segments[0].routing_centroid, None)
+}
+
+///|
+async test "l0 slab: CLZ4 compression enabled for text with transparent decode" {
+  let mem = @store.MemStore::new()
+  let cfg = {
+    ..BuildConfig::single_copy("l0clz4"),
+    segment_rows: 64,
+    use_f16: false,
+    vector_dim: 4,
+  }
+  // 构造高重复度文本以触发 CLZ4 压缩
+  let docs : Array[@core.Doc] = Array(capacity=32)
+  for i in 0..<32 {
+    docs.push({
+      id: (i + 1).to_uint64(),
+      text: "turbofish slabv2 clz4 compression repeated token alpha beta gamma delta " +
+      "turbofish slabv2 clz4 compression repeated token alpha beta gamma delta",
+      vector: [1.0F, 0.0F, 0.0F, 0.0F],
+      category: "cat0",
+      ts: 1700000000L + i.to_int64(),
+      public: true,
+    })
+  }
+  let mid = ingest_l0_slab(mem, cfg, docs, [])
+  let m = load_manifest(mem, "l0clz4", mid)
+  let seg = m.segments[0]
+  let idx = read_slab_index(mem, "l0clz4", seg.id, seg.size_bytes)
+  let text_raw = read_slab_component_by_name(mem, "l0clz4", seg.id, idx, "text")
+  assert_eq(text_raw.length() >= 4, true)
+  assert_eq(
+    text_raw[0] == b'C' &&
+    text_raw[1] == b'L' &&
+    text_raw[2] == b'Z' &&
+    text_raw[3] == b'4',
+    true,
+  )
+  // 透明回读校验
+  let loaded = load_segment_docs(mem, "l0clz4", seg, None, 4)
+  assert_eq(loaded.length(), 32)
+  assert_eq(loaded[0].text, docs[0].text)
+  assert_eq(loaded[31].text, docs[31].text)
+}

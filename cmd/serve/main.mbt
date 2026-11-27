@@ -3456,12 +3456,73 @@ async fn delete_by_filter_core(
 }
 
 ///|
-async fn handle_delete_by_filter(
+/// 解析对象形式的过滤条件（Turbopuffer 兼容）：
+/// 支持 category / ts_min / ts_max / public / categories_in。
+fn parse_object_filter(m : Map[String, Json]) -> @query.Filter raise @core.SpndError {
+  let clauses : Array[@query.Filter] = Array()
+  match m.get("category") {
+    Some(String(s)) => clauses.push(@query.Eq("category", @query.S(s)))
+    Some(_) => raise @core.Corrupt("category filter must be a string")
+    None => ()
+  }
+  match m.get("categories_in") {
+    Some(Array(arr)) => {
+      if arr.is_empty() {
+        raise @core.Corrupt("categories_in must not be empty")
+      }
+      let vals : Array[@query.FVal] = Array(capacity=arr.length())
+      for item in arr {
+        match item {
+          String(s) => vals.push(@query.S(s))
+          _ => raise @core.Corrupt("categories_in elements must be strings")
+        }
+      }
+      clauses.push(@query.In("category", vals))
+    }
+    Some(_) => raise @core.Corrupt("categories_in must be an array")
+    None => ()
+  }
+  match m.get("ts_min") {
+    Some(Number(d, ..)) => clauses.push(@query.Gte("ts", @query.I(d.to_int64())))
+    Some(_) => raise @core.Corrupt("ts_min must be a number")
+    None => ()
+  }
+  match m.get("ts_max") {
+    Some(Number(d, ..)) => clauses.push(@query.Lte("ts", @query.I(d.to_int64())))
+    Some(_) => raise @core.Corrupt("ts_max must be a number")
+    None => ()
+  }
+  match m.get("public") {
+    Some(True) => clauses.push(@query.Eq("public", @query.B(true)))
+    Some(False) => clauses.push(@query.Eq("public", @query.B(false)))
+    Some(_) => raise @core.Corrupt("public filter must be a boolean")
+    None => ()
+  }
+  if clauses.is_empty() {
+    raise @core.Corrupt("missing filter")
+  }
+  if clauses.length() == 1 {
+    clauses[0]
+  } else {
+    @query.And(clauses)
+  }
+}
+
+///|
+fn parse_filter_any(fj : Json) -> @query.Filter raise @core.SpndError {
+  match fj {
+    Array(_) => parse_filter_json(fj)
+    Object(fm) => parse_object_filter(fm)
+    _ => raise @core.Corrupt("filter must be an array or object")
+  }
+}
+
+///|
+async fn execute_delete_by_filter_json(
   store : AnyStore,
   ns : String,
   body : String,
-  conn : @http.ServerConnection,
-) -> Unit raise {
+) -> String raise {
   let j = @json.parse(body) catch {
     _ => raise @core.Corrupt("body is not valid JSON")
   }
@@ -3469,15 +3530,188 @@ async fn handle_delete_by_filter(
     Object(mm) => mm
     _ => raise @core.Corrupt("body must be object")
   }
-  let filter_j = match m.get("filter") {
-    Some(fj) => fj
-    None => raise @core.Corrupt("missing filter")
+  let filter = match m.get("filter") {
+    Some(fj) => parse_filter_any(fj)
+    None => parse_object_filter(m)
   }
-  let filter = parse_filter_json(filter_j)
   let deleted_count = delete_by_filter_core(store, ns, filter)
   let out : Map[String, Json] = Map([])
   out.set("deleted", Json::number(deleted_count.to_double()))
-  respond(conn, 200, Json::object(out).stringify())
+  Json::object(out).stringify()
+}
+
+///|
+async fn handle_delete_by_filter(
+  store : AnyStore,
+  ns : String,
+  body : String,
+  conn : @http.ServerConnection,
+) -> Unit raise {
+  let resp = execute_delete_by_filter_json(store, ns, body)
+  respond(conn, 200, resp)
+}
+
+///|
+async fn execute_copy_from_json(
+  store : AnyStore,
+  ns : String,
+  body : String,
+) -> String raise {
+  let j = @json.parse(body) catch {
+    _ => raise @core.Corrupt("body is not valid JSON")
+  }
+  let m = match j {
+    Object(mm) => mm
+    _ => raise @core.Corrupt("body must be object")
+  }
+  let src_ns = match m.get("source") {
+    Some(String(s)) => s
+    _ => raise @core.Corrupt("missing source")
+  }
+  let copy_metadata = match m.get("copy_metadata") {
+    Some(True) => true
+    Some(False) => false
+    _ => true
+  }
+  let head = create_branch(store, src_ns, ns, copy_metadata)
+  let out : Map[String, Json] = Map([])
+  out.set("ok", Json::boolean(true))
+  out.set("ns", Json::string(ns))
+  out.set("source", Json::string(src_ns))
+  out.set("head", Json::string(head))
+  Json::object(out).stringify()
+}
+
+///|
+async fn handle_copy_from(
+  store : AnyStore,
+  ns : String,
+  body : String,
+  conn : @http.ServerConnection,
+) -> Unit raise {
+  let resp = execute_copy_from_json(store, ns, body)
+  respond(conn, 200, resp)
+}
+
+///|
+async fn execute_aggregate_json(
+  store : AnyStore,
+  ns : String,
+  body : String,
+) -> String raise {
+  let j = @json.parse(body) catch {
+    _ => raise @core.Corrupt("body is not valid JSON")
+  }
+  let m = match j {
+    Object(mm) => mm
+    _ => raise @core.Corrupt("body must be object")
+  }
+  let group_by : String? = match m.get("group_by") {
+    Some(String("category")) => Some("category")
+    Some(String("public")) => Some("public")
+    Some(String(other)) =>
+      raise @core.Corrupt("unsupported group_by \{other} (only category|public)")
+    Some(Null) | None => None
+    Some(_) => raise @core.Corrupt("group_by must be a string")
+  }
+  let filter : @query.Filter? = match m.get("filter") {
+    Some(Null) | None => None
+    Some(fj) => Some(parse_filter_any(fj))
+  }
+  let consistency = match m.get("consistency") {
+    Some(String(s)) =>
+      if s == "strong" || s == "eventual" || s == "strong_nocache" {
+        s
+      } else {
+        raise @core.Corrupt("consistency must be strong or eventual")
+      }
+    Some(_) => raise @core.Corrupt("consistency must be a string")
+    None => "eventual"
+  }
+  let state = get_or_load_ns_state(store, ns)
+  if consistency != "eventual" {
+    reconcile_head_with_metad(store, ns, state)
+  }
+  let n = state.get_query_ns(store, ns)
+  let tomb = @query.tombstones_of(n)
+  let allowed_set : Set[UInt64]? = match filter {
+    Some(f) => {
+      let ids = @query.matching_ids(n, f)
+      let s : Set[UInt64] = Set([])
+      for id in ids {
+        s.add(id)
+      }
+      Some(s)
+    }
+    None => None
+  }
+  let mut total = 0
+  let groups : Map[String, Int] = Map([])
+  let seen_ids : Set[UInt64] = Set([])
+  let mut s_idx = n.manifest.segments.length() - 1
+  while s_idx >= 0 {
+    let seg = n.manifest.segments[s_idx]
+    let sc_opt = match seg_cache.get(seg.id) {
+      Some(sc) => Some(sc)
+      None => (load_segment_cache(store, ns, seg)) catch { _ => None }
+    }
+    match sc_opt {
+      Some(sc) =>
+        for i in 0..<sc.ids.length() {
+          let id = sc.ids[i]
+          if tomb.contains(id) || seen_ids.contains(id) {
+            continue
+          }
+          let ok = match allowed_set {
+            Some(s) => s.contains(id)
+            None => true
+          }
+          if !ok {
+            continue
+          }
+          seen_ids.add(id)
+          total += 1
+          match group_by {
+            Some(gb) => {
+              let key = if gb == "category" {
+                if i < sc.cats.length() { sc.cats[i] } else { "" }
+              } else if i < sc.pubs.length() && !sc.pubs[i] {
+                "false"
+              } else {
+                "true"
+              }
+              let prev = match groups.get(key) {
+                Some(c) => c
+                None => 0
+              }
+              groups.set(key, prev + 1)
+            }
+            None => ()
+          }
+        }
+      None => ()
+    }
+    s_idx -= 1
+  }
+  let groups_json : Map[String, Json] = Map([])
+  for k, v in groups {
+    groups_json.set(k, Json::number(v.to_double()))
+  }
+  let out : Map[String, Json] = Map([])
+  out.set("total", Json::number(total.to_double()))
+  out.set("groups", Json::object(groups_json))
+  Json::object(out).stringify()
+}
+
+///|
+async fn handle_aggregate(
+  store : AnyStore,
+  ns : String,
+  body : String,
+  conn : @http.ServerConnection,
+) -> Unit raise {
+  let resp = execute_aggregate_json(store, ns, body)
+  respond(conn, 200, resp)
 }
 
 ///|
@@ -3747,6 +3981,43 @@ async fn dispatch(
                 _ => "\{e}"
               }
               respond(conn, 400, "{\"error\":\"copy failed: \{msg}\"}")
+            }
+          }
+        }
+        ("copy_from", Post) => {
+          let body = (reader.read_all()).text() catch {
+            _ => ""
+          }
+          handle_copy_from(store, ns, body, conn) catch {
+            e => {
+              let msg = match e {
+                @core.Corrupt(s) => "Corrupt(\{s})"
+                @core.NotFound(s) => "NotFound(\{s})"
+                @core.Truncated(s) => "Truncated(\{s})"
+                @core.BadMagic(s) => "BadMagic(\{s})"
+                @core.CommitConflict(s) => "CommitConflict(\{s})"
+                _ => "\{e}"
+              }
+              respond(conn, 400, "{\"error\":\"copy_from failed: \{msg}\"}")
+            }
+          }
+        }
+        ("aggregate", Post) => {
+          prom_queries_total.val += 1
+          let body = (reader.read_all()).text() catch {
+            _ => ""
+          }
+          handle_aggregate(store, ns, body, conn) catch {
+            e => {
+              let msg = match e {
+                @core.Corrupt(s) => "Corrupt(\{s})"
+                @core.NotFound(s) => "NotFound(\{s})"
+                @core.Truncated(s) => "Truncated(\{s})"
+                @core.BadMagic(s) => "BadMagic(\{s})"
+                @core.CommitConflict(s) => "CommitConflict(\{s})"
+                _ => "\{e}"
+              }
+              respond(conn, 400, "{\"error\":\"aggregate failed: \{msg}\"}")
             }
           }
         }

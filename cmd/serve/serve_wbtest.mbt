@@ -1151,3 +1151,254 @@ async test "cmd/serve: per-query consistency strong sees newly committed head wi
   assert_eq(resp_strong.contains("\"id\":1"), true)
   assert_eq(resp_strong.contains("\"id\":2"), true)
 }
+
+///|
+async test "cmd/serve: delete_by_filter object filter JSON (category, ts_min, ts_max, public, categories_in)" {
+  reset_coordinator_for_test()
+  reset_group_commit_for_test()
+  let sim_cfg = @simstore.SimConfig::aws_default(1301U)
+  let sim = @simstore.SimStore::new(sim_cfg)
+  let store : AnyStore = Sim(sim)
+  let ns = "test_serve_del_obj_filter"
+  let docs : Array[@core.Doc] = [
+    {
+      id: 1UL,
+      text: "alpha doc",
+      vector: [1.0, 0.0, 0.0, 0.0],
+      category: "tech",
+      ts: 100L,
+      public: true,
+    },
+    {
+      id: 2UL,
+      text: "beta doc",
+      vector: [0.0, 1.0, 0.0, 0.0],
+      category: "science",
+      ts: 250L,
+      public: true,
+    },
+    {
+      id: 3UL,
+      text: "gamma doc",
+      vector: [0.0, 0.0, 1.0, 0.0],
+      category: "art",
+      ts: 350L,
+      public: false,
+    },
+    {
+      id: 4UL,
+      text: "delta doc",
+      vector: [0.0, 0.0, 0.0, 1.0],
+      category: "tech",
+      ts: 500L,
+      public: false,
+    },
+  ]
+  let _ = submit_batch(store, ns, docs, [], true)
+
+  // Top-level object filter: categories_in + ts_min + ts_max + public -> matches id 2 only
+  let resp1 = execute_delete_by_filter_json(
+    store,
+    ns,
+    "{\"categories_in\":[\"tech\",\"science\"],\"ts_min\":200,\"ts_max\":400,\"public\":true}",
+  )
+  assert_eq(resp1.contains("\"deleted\":1"), true)
+
+  // Nested "filter" object: category = "art", public = false -> matches id 3
+  let resp2 = execute_delete_by_filter_json(
+    store,
+    ns,
+    "{\"filter\":{\"category\":\"art\",\"public\":false}}",
+  )
+  assert_eq(resp2.contains("\"deleted\":1"), true)
+
+  let qn = get_or_load_ns_state(store, ns).get_query_ns(store, ns)
+  assert_eq(@query.count_docs(qn, None), 2)
+  assert_eq(lookup_doc_full(store, ns, qn, 1UL) is Some(_), true)
+  assert_eq(lookup_doc_full(store, ns, qn, 2UL) is None, true)
+  assert_eq(lookup_doc_full(store, ns, qn, 3UL) is None, true)
+  assert_eq(lookup_doc_full(store, ns, qn, 4UL) is Some(_), true)
+}
+
+///|
+async test "cmd/serve: copy_from zero-copy branch and write/delete isolation" {
+  reset_coordinator_for_test()
+  reset_group_commit_for_test()
+  reset_branch_origins_for_test()
+  let sim_cfg = @simstore.SimConfig::aws_default(1302U)
+  let sim = @simstore.SimStore::new(sim_cfg)
+  let store : AnyStore = Sim(sim)
+  let src_ns = "test_serve_copy_from_src"
+  let branch_ns = "test_serve_copy_from_branch"
+  let dim = 4
+  let cfg = @build.BuildConfig::single_copy(src_ns)
+  let docs : Array[@core.Doc] = [
+    {
+      id: 10UL,
+      text: "shared base document one",
+      vector: [1.0, 0.0, 0.0, 0.0],
+      category: "base",
+      ts: 100L,
+      public: true,
+    },
+    {
+      id: 20UL,
+      text: "shared base document two",
+      vector: [0.0, 1.0, 0.0, 0.0],
+      category: "base",
+      ts: 200L,
+      public: false,
+    },
+  ]
+  @build.ingest(store, { ..cfg, vector_dim: dim }, docs)
+
+  // 1. copy_from creates zero-copy branch
+  let copy_resp = execute_copy_from_json(
+    store,
+    branch_ns,
+    "{\"source\":\"test_serve_copy_from_src\"}",
+  )
+  assert_eq(copy_resp.contains("\"ok\":true"), true)
+  assert_eq(copy_resp.contains("\"source\":\"test_serve_copy_from_src\""), true)
+
+  // Verify zero segment files were copied under branch_ns/_segments/
+  assert_eq(raw_list(store, "\{branch_ns}/_segments/").length(), 0)
+
+  let qn_branch0 = get_or_load_ns_state(store, branch_ns).get_query_ns(
+    store, branch_ns,
+  )
+  assert_eq(@query.count_docs(qn_branch0, None), 2)
+
+  // 2. Write new doc to branch and delete doc 10 on branch
+  let _ = submit_batch(
+    store,
+    branch_ns,
+    [
+      {
+        id: 30UL,
+        text: "branch only document",
+        vector: [0.0, 0.0, 1.0, 0.0],
+        category: "branch",
+        ts: 300L,
+        public: true,
+      },
+    ],
+    [],
+    true,
+  )
+  let del_resp = execute_delete_by_filter_json(
+    store,
+    branch_ns,
+    "{\"category\":\"base\",\"public\":true}",
+  )
+  assert_eq(del_resp.contains("\"deleted\":1"), true)
+
+  // Branch sees doc 20 + doc 30, and doc 10 is deleted
+  let qn_branch1 = get_or_load_ns_state(store, branch_ns).get_query_ns(
+    store, branch_ns,
+  )
+  assert_eq(@query.count_docs(qn_branch1, None), 2)
+  assert_eq(lookup_doc_full(store, branch_ns, qn_branch1, 10UL) is None, true)
+  assert_eq(lookup_doc_full(store, branch_ns, qn_branch1, 20UL) is Some(_), true)
+  assert_eq(lookup_doc_full(store, branch_ns, qn_branch1, 30UL) is Some(_), true)
+
+  // Source namespace is completely isolated and unaffected
+  active_ns.remove(src_ns)
+  let qn_src = get_or_load_ns_state(store, src_ns).get_query_ns(store, src_ns)
+  assert_eq(@query.count_docs(qn_src, None), 2)
+  assert_eq(lookup_doc_full(store, src_ns, qn_src, 10UL) is Some(_), true)
+  assert_eq(lookup_doc_full(store, src_ns, qn_src, 20UL) is Some(_), true)
+  assert_eq(lookup_doc_full(store, src_ns, qn_src, 30UL) is None, true)
+}
+
+///|
+async test "cmd/serve: aggregate group_by category and public with filter" {
+  reset_coordinator_for_test()
+  reset_group_commit_for_test()
+  let sim_cfg = @simstore.SimConfig::aws_default(1303U)
+  let sim = @simstore.SimStore::new(sim_cfg)
+  let store : AnyStore = Sim(sim)
+  let ns = "test_serve_aggregate"
+  let dim = 4
+  let cfg = @build.BuildConfig::single_copy(ns)
+  let docs : Array[@core.Doc] = [
+    {
+      id: 1UL,
+      text: "one",
+      vector: [1.0, 0.0, 0.0, 0.0],
+      category: "books",
+      ts: 100L,
+      public: true,
+    },
+    {
+      id: 2UL,
+      text: "two",
+      vector: [0.0, 1.0, 0.0, 0.0],
+      category: "books",
+      ts: 200L,
+      public: false,
+    },
+    {
+      id: 3UL,
+      text: "three",
+      vector: [0.0, 0.0, 1.0, 0.0],
+      category: "music",
+      ts: 300L,
+      public: true,
+    },
+    {
+      id: 4UL,
+      text: "four",
+      vector: [0.0, 0.0, 0.0, 1.0],
+      category: "games",
+      ts: 400L,
+      public: true,
+    },
+  ]
+  @build.ingest(store, { ..cfg, vector_dim: dim, global_vec_parts: true }, docs)
+  // Tombstone doc 4 so it is excluded from aggregations
+  let _ = delete_by_filter_core(store, ns, @query.Eq("category", @query.S("games")))
+
+  // 1. group_by category (no filter)
+  let resp_cat = execute_aggregate_json(
+    store,
+    ns,
+    "{\"group_by\":\"category\"}",
+  )
+  let j_cat = @json.parse(resp_cat) catch { _ => fail("bad json") }
+  match j_cat {
+    Object(m) => {
+      assert_eq(m.get("total"), Some(Json::number(3.0)))
+      match m.get("groups") {
+        Some(Object(g)) => {
+          assert_eq(g.get("books"), Some(Json::number(2.0)))
+          assert_eq(g.get("music"), Some(Json::number(1.0)))
+          assert_eq(g.get("games") is None, true)
+        }
+        _ => fail("expected groups object")
+      }
+    }
+    _ => fail("expected object")
+  }
+
+  // 2. group_by public with object filter ts_min=150
+  let resp_pub = execute_aggregate_json(
+    store,
+    ns,
+    "{\"group_by\":\"public\",\"filter\":{\"ts_min\":150}}",
+  )
+  let j_pub = @json.parse(resp_pub) catch { _ => fail("bad json") }
+  match j_pub {
+    Object(m) => {
+      assert_eq(m.get("total"), Some(Json::number(2.0)))
+      match m.get("groups") {
+        Some(Object(g)) => {
+          assert_eq(g.get("true"), Some(Json::number(1.0)))
+          assert_eq(g.get("false"), Some(Json::number(1.0)))
+        }
+        _ => fail("expected groups object")
+      }
+    }
+    _ => fail("expected object")
+  }
+}

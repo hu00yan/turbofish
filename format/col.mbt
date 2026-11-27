@@ -3,7 +3,7 @@
 // SPNDCOL1（定长/字符串/布尔列），20B 头：
 //   [0..8)   magic "SPNDCOL1"
 //   [8]      dtype: 1=u64 2=u32 3=i64 4=f32 5=string 6=bool
-//   [9]      flags: bit0=字典编码字符串列 bit1=位图布尔列（其余保留，写 0）
+//   [9]      flags: bit0=字典编码字符串列 bit1=位图布尔列 bit2=delta+zigzag+uvarint64（其余保留，写 0）
 //   [10..14) count u32 LE
 //   [14..18) extra u32 LE（普通 string: data 字节数；字典 string: dict_data 字节数；其余 0）
 //   [18..20) 保留 u16
@@ -66,6 +66,10 @@ pub const COL_FLAG_DICT : Int = 1
 ///|
 /// SPNDCOL1 flags bit1：布尔列位图。
 pub const COL_FLAG_BITMAP : Int = 2
+
+///|
+/// SPNDCOL1 flags bit2：u64/i64 列 delta + zigzag + uvarint64 编码。
+pub const COL_FLAG_DELTA : Int = 4
 
 ///|
 #derive(Debug)
@@ -253,27 +257,137 @@ pub fn is_bitmap_bool(bs : Bytes) -> Bool {
 }
 
 ///|
+fn write_uvarint64(b : Buffer, v : UInt64) -> Unit {
+  let mut x = v
+  while x >= 0x80UL {
+    b.write_byte(((x & 0x7FUL) | 0x80UL).to_int().to_byte())
+    x = x >> 7
+  }
+  b.write_byte(x.to_int().to_byte())
+}
+
+///|
+fn fa_uvarint64(
+  fa : FixedArray[Byte],
+  pos : Int,
+  end : Int,
+) -> (UInt64, Int) raise @core.SpndError {
+  let mut result : UInt64 = 0UL
+  let mut shift = 0
+  let mut p = pos
+  while true {
+    if p >= end {
+      raise @core.Truncated("uvarint64 at \{pos}")
+    }
+    let b = fa[p].to_int()
+    p = p + 1
+    result = result | ((b & 0x7F).to_uint64() << shift)
+    if (b & 0x80) == 0 {
+      break
+    }
+    shift += 7
+    if shift > 63 {
+      raise @core.Corrupt("uvarint64 too long at \{pos}")
+    }
+  }
+  (result, p)
+}
+
+///|
+fn zigzag_encode_i64(v : Int64) -> UInt64 {
+  let sign = if v < 0L { -1L } else { 0L }
+  ((v << 1) ^ sign).reinterpret_as_uint64()
+}
+
+///|
+fn zigzag_decode_i64(u : UInt64) -> Int64 {
+  let half = (u >> 1).reinterpret_as_int64()
+  let neg = -((u & 1UL).reinterpret_as_int64())
+  half ^ neg
+}
+
+///|
+/// UInt64 列编码：可选 `compress=true` 先做 delta + zigzag + uvarint64（若更紧凑），
+/// 再经 CLZ4 块压缩（不可压缩时自动回退）。
+pub fn encode_col_u64(arr : Array[UInt64], compress? : Bool = false) -> Bytes {
+  if !compress {
+    let b = Buffer(size_hint=20 + arr.length() * 8)
+    write_col_header(b, DT_U64, 0, arr.length(), 0)
+    for v in arr {
+      b.write_uint64_le(v)
+    }
+    return b.to_bytes()
+  }
+  let db = Buffer(size_hint=20 + arr.length() * 2)
+  write_col_header(db, DT_U64, COL_FLAG_DELTA, arr.length(), 0)
+  let mut prev = 0UL
+  for v in arr {
+    let delta = (v - prev).reinterpret_as_int64()
+    write_uvarint64(db, zigzag_encode_i64(delta))
+    prev = v
+  }
+  let delta_bs = db.to_bytes()
+  let raw_len = 20 + arr.length() * 8
+  let inner = if delta_bs.length() < raw_len {
+    delta_bs
+  } else {
+    let rb = Buffer(size_hint=raw_len)
+    write_col_header(rb, DT_U64, 0, arr.length(), 0)
+    for v in arr {
+      rb.write_uint64_le(v)
+    }
+    rb.to_bytes()
+  }
+  encode_compressed_block(inner)
+}
+
+///|
+/// Int64 列编码：可选 `compress=true` 先做 delta + zigzag + uvarint64（若更紧凑），
+/// 再经 CLZ4 块压缩（不可压缩时自动回退）。
+pub fn encode_col_i64(arr : Array[Int64], compress? : Bool = false) -> Bytes {
+  if !compress {
+    let b = Buffer(size_hint=20 + arr.length() * 8)
+    write_col_header(b, DT_I64, 0, arr.length(), 0)
+    for v in arr {
+      b.write_int64_le(v)
+    }
+    return b.to_bytes()
+  }
+  let db = Buffer(size_hint=20 + arr.length() * 2)
+  write_col_header(db, DT_I64, COL_FLAG_DELTA, arr.length(), 0)
+  let mut prev = 0L
+  for v in arr {
+    let delta = (v.reinterpret_as_uint64() - prev.reinterpret_as_uint64()).reinterpret_as_int64()
+    write_uvarint64(db, zigzag_encode_i64(delta))
+    prev = v
+  }
+  let delta_bs = db.to_bytes()
+  let raw_len = 20 + arr.length() * 8
+  let inner = if delta_bs.length() < raw_len {
+    delta_bs
+  } else {
+    let rb = Buffer(size_hint=raw_len)
+    write_col_header(rb, DT_I64, 0, arr.length(), 0)
+    for v in arr {
+      rb.write_int64_le(v)
+    }
+    rb.to_bytes()
+  }
+  encode_compressed_block(inner)
+}
+
+///|
 pub fn encode_col(cd : ColData, compress? : Bool = false) -> Bytes {
   let b = Buffer()
   match cd {
-    ColU64(arr) => {
-      write_col_header(b, DT_U64, 0, arr.length(), 0)
-      for v in arr {
-        b.write_uint64_le(v)
-      }
-    }
+    ColU64(arr) => return encode_col_u64(arr, compress~)
     ColU32(arr) => {
       write_col_header(b, DT_U32, 0, arr.length(), 0)
       for v in arr {
         b.write_uint_le(v.reinterpret_as_uint())
       }
     }
-    ColI64(arr) => {
-      write_col_header(b, DT_I64, 0, arr.length(), 0)
-      for v in arr {
-        b.write_int64_le(v)
-      }
-    }
+    ColI64(arr) => return encode_col_i64(arr, compress~)
     ColF32(arr) => {
       write_col_header(b, DT_F32, 0, arr.length(), 0)
       for v in arr {
@@ -366,12 +480,25 @@ pub fn decode_col(bs : Bytes) -> ColData raise @core.SpndError {
   }
   match dtype8 {
     d if d == DT_U64 => {
-      if 20 + count * 8 > bs.length() {
-        raise @core.Truncated("u64 col payload")
-      }
       let arr : Array[UInt64] = Array(capacity=count)
-      for i in 0..<count {
-        arr.push(fa_u64(fa, 20 + i * 8))
+      if (flags8 & COL_FLAG_DELTA) != 0 {
+        let mut pos = 20
+        let end = bs.length()
+        let mut prev = 0UL
+        for _ in 0..<count {
+          let (zz, p1) = fa_uvarint64(fa, pos, end)
+          pos = p1
+          let cur = prev + zigzag_decode_i64(zz).reinterpret_as_uint64()
+          arr.push(cur)
+          prev = cur
+        }
+      } else {
+        if 20 + count * 8 > bs.length() {
+          raise @core.Truncated("u64 col payload")
+        }
+        for i in 0..<count {
+          arr.push(fa_u64(fa, 20 + i * 8))
+        }
       }
       ColU64(arr)
     }
@@ -386,12 +513,26 @@ pub fn decode_col(bs : Bytes) -> ColData raise @core.SpndError {
       ColU32(arr)
     }
     d if d == DT_I64 => {
-      if 20 + count * 8 > bs.length() {
-        raise @core.Truncated("i64 col payload")
-      }
       let arr : Array[Int64] = Array(capacity=count)
-      for i in 0..<count {
-        arr.push(fa_i64(fa, 20 + i * 8))
+      if (flags8 & COL_FLAG_DELTA) != 0 {
+        let mut pos = 20
+        let end = bs.length()
+        let mut prev = 0L
+        for _ in 0..<count {
+          let (zz, p1) = fa_uvarint64(fa, pos, end)
+          pos = p1
+          let delta = zigzag_decode_i64(zz).reinterpret_as_uint64()
+          let cur = (prev.reinterpret_as_uint64() + delta).reinterpret_as_int64()
+          arr.push(cur)
+          prev = cur
+        }
+      } else {
+        if 20 + count * 8 > bs.length() {
+          raise @core.Truncated("i64 col payload")
+        }
+        for i in 0..<count {
+          arr.push(fa_i64(fa, 20 + i * 8))
+        }
       }
       ColI64(arr)
     }

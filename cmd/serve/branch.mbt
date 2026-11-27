@@ -206,10 +206,15 @@ pub async fn create_branch(
     raise @core.Corrupt("branch_name cannot be the same as source namespace")
   }
 
-  // 1. 获取源 namespace 的当前 head manifest
+  // 1. 源 namespace 元数据与当前 head manifest
+  let src_meta = match ns_meta(store, src_ns) {
+    Some(m) => m
+    None =>
+      raise @core.NotFound("source namespace \{src_ns} metadata not found")
+  }
   let head = match @store.read_head_pointer(store, src_ns) {
     Some(h) => h
-    None => @store.read_head(store, src_ns, "")
+    None => @store.read_head(store, src_ns, src_meta.head_manifest)
   }
   if head == "" {
     raise @core.NotFound(
@@ -233,13 +238,7 @@ pub async fn create_branch(
   store.put(origin_key, @utf8.encode(src_ns))
   branch_origins.set(branch_name, src_ns)
 
-  // 4. 源 namespace 元数据
-  let src_meta = match ns_meta(store, src_ns) {
-    Some(m) => m
-    None =>
-      raise @core.NotFound("source namespace \{src_ns} metadata not found")
-  }
-
+  // 4. 写入 branch namespace 元数据（head_manifest 置空，运行时从 _head_ptr/_heads 读取）
   let branch_meta : @format.NamespaceMeta = {
     ..src_meta,
     ns_name: branch_name,

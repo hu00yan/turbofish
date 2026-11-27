@@ -115,3 +115,103 @@ test "compressed text column roundtrip and backward compatibility" {
   assert_eq(dict.length(), 5)
   assert_eq(codes.length(), 120)
 }
+
+///|
+test "compressed u64 column delta+clz4 roundtrip, ratio, and backward compatibility" {
+  let ids : Array[UInt64] = Array(capacity=500)
+  for i in 0..<500 {
+    ids.push((i + 1).to_uint64())
+  }
+  let raw = encode_col_u64(ids)
+  let comp = encode_col_u64(ids, compress=true)
+  // 顺序 ID 经 delta+CLZ4 压缩后应显著小于原始大小（>10x 压缩率）
+  assert_eq(comp.length() < raw.length() / 10, true)
+  match decode_col(comp) {
+    ColU64(arr) => assert_eq(arr, ids)
+    _ => fail("expected ColU64 from compressed col")
+  }
+  // 向后兼容：未压缩旧格式仍可正常解码
+  match decode_col(raw) {
+    ColU64(arr) => assert_eq(arr, ids)
+    _ => fail("expected ColU64 from uncompressed col")
+  }
+  // 边界情况：空列、单值、极大值跳变、递减与伪随机不可压缩值
+  let edge_cases : Array[Array[UInt64]] = [
+    [],
+    [42UL],
+    [0UL, 0xFFFFFFFFFFFFFFFFUL, 1UL, 0x8000000000000000UL, 0UL],
+    [1000UL, 999UL, 998UL, 500UL, 0UL],
+  ]
+  for tc in edge_cases {
+    let enc = encode_col_u64(tc, compress=true)
+    match decode_col(enc) {
+      ColU64(arr) => assert_eq(arr, tc)
+      _ => fail("expected ColU64 on edge case")
+    }
+  }
+  let mut state : UInt64 = 0x9E3779B97F4A7C15UL
+  let rand_ids : Array[UInt64] = Array(capacity=64)
+  for _ in 0..<64 {
+    state = state * 6364136223846793005UL + 1442695040888963407UL
+    rand_ids.push(state)
+  }
+  let rand_raw = encode_col_u64(rand_ids)
+  let rand_comp = encode_col_u64(rand_ids, compress=true)
+  assert_eq(rand_comp.length() <= rand_raw.length(), true)
+  match decode_col(rand_comp) {
+    ColU64(arr) => assert_eq(arr, rand_ids)
+    _ => fail("expected ColU64 on random ids")
+  }
+}
+
+///|
+test "compressed i64 column delta+clz4 roundtrip, ratio, and backward compatibility" {
+  let tss : Array[Int64] = Array(capacity=500)
+  for i in 0..<500 {
+    tss.push(1700000000L + i.to_int64() * 10L)
+  }
+  let raw = encode_col_i64(tss)
+  let comp = encode_col_i64(tss, compress=true)
+  assert_eq(comp.length() < raw.length() / 10, true)
+  match decode_col(comp) {
+    ColI64(arr) => assert_eq(arr, tss)
+    _ => fail("expected ColI64 from compressed col")
+  }
+  match decode_col(raw) {
+    ColI64(arr) => assert_eq(arr, tss)
+    _ => fail("expected ColI64 from uncompressed col")
+  }
+  // 边界情况：空列、负数、极值跳变
+  let edge_cases : Array[Array[Int64]] = [
+    [],
+    [-1L],
+    [-9223372036854775808L, 9223372036854775807L, 0L, -123456789L],
+    [1700000100L, 1700000090L, 1700000095L, 1700000000L],
+  ]
+  for tc in edge_cases {
+    let enc = encode_col_i64(tc, compress=true)
+    match decode_col(enc) {
+      ColI64(arr) => assert_eq(arr, tc)
+      _ => fail("expected ColI64 on edge case")
+    }
+  }
+}
+
+///|
+test "compressed u32 column clz4 roundtrip and ratio" {
+  let dlens : Array[Int] = Array(capacity=200)
+  for i in 0..<200 {
+    dlens.push(10 + i % 4)
+  }
+  let raw = encode_col(ColU32(dlens))
+  let comp = encode_col(ColU32(dlens), compress=true)
+  assert_eq(comp.length() < raw.length() / 2, true)
+  match decode_col(comp) {
+    ColU32(arr) => assert_eq(arr, dlens)
+    _ => fail("expected ColU32 from compressed col")
+  }
+  match decode_col(raw) {
+    ColU32(arr) => assert_eq(arr, dlens)
+    _ => fail("expected ColU32 from uncompressed col")
+  }
+}

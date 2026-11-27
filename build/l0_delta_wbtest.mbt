@@ -490,3 +490,114 @@ async test "l0 slab: CLZ4 compression enabled for text with transparent decode" 
   assert_eq(loaded[0].text, docs[0].text)
   assert_eq(loaded[31].text, docs[31].text)
 }
+
+///|
+async test "l0 slab: id, ts, fts/doc_len compressed while fts/postings remains uncompressed" {
+  let mem = @store.MemStore::new()
+  let cfg = {
+    ..BuildConfig::single_copy("l0colcomp"),
+    segment_rows: 128,
+    use_f16: false,
+    vector_dim: 4,
+  }
+  let docs : Array[@core.Doc] = Array(capacity=64)
+  for i in 0..<64 {
+    docs.push({
+      id: (i + 1000).to_uint64(),
+      text: "turbofish slabv2 delta clz4 compression alpha beta gamma " +
+      "turbofish slabv2 delta clz4 compression alpha beta gamma",
+      vector: [1.0F, 0.0F, 0.0F, 0.0F],
+      category: "cat0",
+      ts: 1700000000L + i.to_int64() * 5L,
+      public: true,
+    })
+  }
+  let mid = ingest_l0_slab(mem, cfg, docs, [])
+  let m = load_manifest(mem, "l0colcomp", mid)
+  let seg = m.segments[0]
+  let idx = read_slab_index(mem, "l0colcomp", seg.id, seg.size_bytes)
+
+  // id, ts, fts/doc_len, text 均应触发压缩并显著小于未压缩编码
+  let id_raw = read_slab_component_by_name(mem, "l0colcomp", seg.id, idx, "id")
+  let ts_raw = read_slab_component_by_name(mem, "l0colcomp", seg.id, idx, "ts")
+  let dlen_raw = read_slab_component_by_name(
+    mem,
+    "l0colcomp",
+    seg.id,
+    idx,
+    "fts/doc_len",
+  )
+  let text_raw = read_slab_component_by_name(mem, "l0colcomp", seg.id, idx, "text")
+  assert_eq(id_raw.length() < 20 + 64 * 8 / 4, true)
+  assert_eq(ts_raw.length() < 20 + 64 * 8 / 4, true)
+  assert_eq(dlen_raw.length() < 20 + 64 * 4 / 2, true)
+  assert_eq(
+    text_raw.length() >= 4 &&
+    text_raw[0] == b'C' &&
+    text_raw[1] == b'L' &&
+    text_raw[2] == b'Z' &&
+    text_raw[3] == b'4',
+    true,
+  )
+
+  // fts/postings 保持未压缩以支持 O(1) term Range GET
+  let post_raw = read_slab_component_by_name(
+    mem,
+    "l0colcomp",
+    seg.id,
+    idx,
+    "fts/postings",
+  )
+  assert_eq(
+    post_raw.length() >= 4 &&
+    post_raw[0] == b'C' &&
+    post_raw[1] == b'L' &&
+    post_raw[2] == b'Z' &&
+    post_raw[3] == b'4',
+    false,
+  )
+  let dir = read_slab_fts_dir(mem, "l0colcomp", seg.id, idx)
+  assert_eq(dir.length() > 0, true)
+  let term0 = dir[0]
+  let term_slice = read_slab_fts_postings_range(
+    mem,
+    "l0colcomp",
+    seg.id,
+    idx,
+    term0.offset,
+    term0.size,
+  )
+  assert_eq(term_slice.length(), term0.size)
+  assert_eq(@format.read_postings(post_raw, term0).length(), 64)
+
+  // read_slab_column 与 load_segment_docs 透明解码一致
+  match read_slab_column(mem, "l0colcomp", seg.id, idx, "id") {
+    @format.ColU64(arr) => {
+      assert_eq(arr.length(), 64)
+      assert_eq(arr[0], 1000UL)
+      assert_eq(arr[63], 1063UL)
+    }
+    _ => fail("expected ColU64")
+  }
+  match read_slab_column(mem, "l0colcomp", seg.id, idx, "ts") {
+    @format.ColI64(arr) => {
+      assert_eq(arr.length(), 64)
+      assert_eq(arr[0], 1700000000L)
+      assert_eq(arr[63], 1700000000L + 63L * 5L)
+    }
+    _ => fail("expected ColI64")
+  }
+  match read_slab_column(mem, "l0colcomp", seg.id, idx, "fts/doc_len") {
+    @format.ColU32(arr) => {
+      assert_eq(arr.length(), 64)
+      assert_eq(arr[0] > 0, true)
+    }
+    _ => fail("expected ColU32")
+  }
+  let loaded = load_segment_docs(mem, "l0colcomp", seg, None, 4)
+  assert_eq(loaded.length(), 64)
+  assert_eq(loaded[0].id, 1000UL)
+  assert_eq(loaded[63].id, 1063UL)
+  assert_eq(loaded[63].ts, 1700000000L + 63L * 5L)
+  assert_eq(loaded[63].text, docs[63].text)
+}

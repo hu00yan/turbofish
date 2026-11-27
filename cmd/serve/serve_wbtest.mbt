@@ -1514,3 +1514,145 @@ async test "cmd/serve: copy_from + delete_by_filter survives cold restart (ns_ca
     _ => fail("expected query object")
   }
 }
+
+///|
+async test "cmd/serve: AnyStore retries ChaosStore 503 across get/put/list/head_version/put_many/get_many" {
+  let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(901U))
+  let chaos = @simstore.ChaosStore::new(sim, 901UL)
+  let store : AnyStore = Chaos(chaos)
+
+  // 1. put + get 均注入最多 2 次 503（在 max_attempts=4 内必须重试成功）
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  @store.ObjectStore::put(store, "chaos/k1", @utf8.encode("hello-chaos"))
+  assert_eq(chaos.faults_injected(), 2)
+
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let got = @store.ObjectStore::get(store, "chaos/k1")
+  assert_eq(got is Some(_), true)
+  assert_eq(@utf8.decode(got.unwrap().exact_view()) catch { _ => "" }, "hello-chaos")
+
+  // 2. put_many + get_many 在 503 下重试成功
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  @store.ObjectStore::put_many(store, [
+    ("chaos/k2", @utf8.encode("val2")),
+    ("chaos/k3", @utf8.encode("val3")),
+  ])
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let batch = @store.ObjectStore::get_many(store, ["chaos/k2", "chaos/missing", "chaos/k3"])
+  assert_eq(batch.length(), 3)
+  assert_eq(@utf8.decode(batch[0].unwrap().exact_view()) catch { _ => "" }, "val2")
+  assert_eq(batch[1] is None, true)
+  assert_eq(@utf8.decode(batch[2].unwrap().exact_view()) catch { _ => "" }, "val3")
+
+  // 3. list + head_version 在 503 下重试成功
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let listed = @store.ObjectStore::list(store, "chaos/")
+  assert_eq(listed.length(), 3)
+
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let ver = @store.ObjectStore::head_version(store, "chaos/k1")
+  assert_eq(ver is Some(_), true)
+}
+
+///|
+async test "cmd/serve: AnyStore retries ChaosStore TruncatedRangeGet on get_range and get_range_many" {
+  let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(902U))
+  let chaos = @simstore.ChaosStore::new(sim, 902UL)
+  let store : AnyStore = Chaos(chaos)
+
+  @store.ObjectStore::put(store, "chaos/range_obj", @utf8.encode("0123456789abcdef"))
+
+  // get_range 注入 2 次 TruncatedRangeGet(64)，必须在第 3 次尝试读回完整切片
+  chaos.inject_truncated_range(64, probability=1.0, max_triggers=2)
+  let r1 = @store.ObjectStore::get_range(store, "chaos/range_obj", 2, 8)
+  assert_eq(r1 is Some(_), true)
+  assert_eq(@utf8.decode(r1.unwrap().exact_view()) catch { _ => "" }, "23456789")
+
+  // get_range_many 注入 2 次 TruncatedRangeGet(64) 与 1 次 503，也必须全部读回完整切片
+  chaos.clear_rules()
+  chaos.inject_truncated_range(64, probability=1.0, max_triggers=2)
+  chaos.inject_503(probability=1.0, max_triggers=1)
+  let rs = @store.ObjectStore::get_range_many(store, [
+    ("chaos/range_obj", 0, 4),
+    ("chaos/range_obj", 10, 6),
+  ])
+  assert_eq(rs.length(), 2)
+  assert_eq(@utf8.decode(rs[0].unwrap().exact_view()) catch { _ => "" }, "0123")
+  assert_eq(@utf8.decode(rs[1].unwrap().exact_view()) catch { _ => "" }, "abcdef")
+}
+
+///|
+async test "cmd/serve: put_if_match retries 503 but never retries 412 CommitConflict" {
+  let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(903U))
+  let chaos = @simstore.ChaosStore::new(sim, 903UL)
+  let store : AnyStore = Chaos(chaos)
+
+  // 1. 412 冲突不能被盲目重试：total_calls 只增加 1 次
+  let calls_before_412 = chaos.total_calls()
+  chaos.inject_412(probability=1.0, max_triggers=3)
+  let ok_412 = @store.ObjectStore::put_if_match(
+    store,
+    "chaos/cas1",
+    None,
+    @utf8.encode("v1"),
+  )
+  assert_eq(ok_412, false)
+  assert_eq(chaos.total_calls() - calls_before_412, 1)
+
+  // 2. 503 瞬时故障应当重试并最终成功
+  chaos.clear_rules()
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let ok_503 = @store.ObjectStore::put_if_match(
+    store,
+    "chaos/cas2",
+    None,
+    @utf8.encode("v2"),
+  )
+  assert_eq(ok_503, true)
+  let got = @store.ObjectStore::get(store, "chaos/cas2")
+  assert_eq(@utf8.decode(got.unwrap().exact_view()) catch { _ => "" }, "v2")
+}
+
+///|
+async test "cmd/serve: AnyStore::put_parts writes multi-part payload and retries 503" {
+  let sim = @simstore.SimStore::new(@simstore.SimConfig::aws_default(904U))
+  let chaos = @simstore.ChaosStore::new(sim, 904UL)
+  let store : AnyStore = Chaos(chaos)
+
+  chaos.inject_503(probability=1.0, max_triggers=2)
+  let ok = store.put_parts(
+    "chaos/parts_obj",
+    [@utf8.encode("part1-"), @utf8.encode("part2-"), @utf8.encode("part3")],
+  )
+  assert_eq(ok, true)
+  let got = @store.ObjectStore::get(store, "chaos/parts_obj")
+  assert_eq(
+    @utf8.decode(got.unwrap().exact_view()) catch { _ => "" },
+    "part1-part2-part3",
+  )
+}
+
+///|
+priv suberror MockUpstreamError {
+  Upstream503(String)
+  Upstream429(String)
+  RateLimit(String)
+  Timeout(String)
+}
+
+///|
+test "cmd/serve: http_error_status maps transient upstream errors to 503 and others to 400" {
+  assert_eq(http_error_status(MockUpstreamError::Upstream503("503 SlowDown")), 503)
+  assert_eq(http_error_status(MockUpstreamError::Upstream429("429 TooManyRequests")), 503)
+  assert_eq(http_error_status(MockUpstreamError::RateLimit("RateLimit")), 503)
+  assert_eq(http_error_status(MockUpstreamError::Timeout("Timeout")), 503)
+  assert_eq(http_error_status(@core.Truncated("short range")), 503)
+  assert_eq(http_error_status(@core.Corrupt("bad json")), 400)
+  assert_eq(http_error_status(@core.NotFound("missing ns")), 400)
+  assert_eq(http_error_status(@core.CommitConflict("cas conflict")), 400)
+}
